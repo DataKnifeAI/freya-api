@@ -1,0 +1,94 @@
+# Freya API
+
+![Freya API](docs/hero.jpg)
+
+**Freya automation API** — the Studio brain for [DataKnifeAI](https://dataknife.ai) Freya. Routes natural-language sessions through OpenRouter (chat / assist / cloud generate), talks to the local diffusion worker for GPU stills and GIFs, owns gallery + Civitai install jobs, and serves the versioned **`/v1`** contract that freya-web and freya-mcp consume. This repo builds Harbor image **`library/freya-api`**.
+
+Meta compose/pins and the full stack stay in [freya](https://github.com/DataKnifeAI/freya).
+
+## What it is
+
+- Rust `freya-api` binary on `:8080` — `/healthz` + `/v1/*`
+- Runtime instruction packs under `packs/` (`FREYA_PACKS_DIR`) for converse / draft / plan tones
+- Optional bearer (`FREYA_API_TOKEN`) or admin login; unset both → open `/v1` for local/dev only
+- Calls **[freya-worker](https://github.com/DataKnifeAI/freya-worker)** at `FREYA_DIFFUSION_WORKER_URL` (same `FREYA_WORKER_TOKEN` when set)
+
+## Relation to other components
+
+| Component | Role vs this API |
+|-----------|------------------|
+| [freya-web](https://github.com/DataKnifeAI/freya-web) | Studio UI — HTTP `/v1/*` (+ `/healthz`) |
+| [freya-mcp](https://github.com/DataKnifeAI/freya-mcp) | Thin Streamable HTTP proxy over the same `/v1` tools |
+| [freya-worker](https://github.com/DataKnifeAI/freya-worker) | GPU facade — API proxies generate / assets / base-model |
+| [freya-operator](https://github.com/DataKnifeAI/freya-operator) | Pins `apiImage` on FreyaStudio; does not live in this repo |
+| [freya](https://github.com/DataKnifeAI/freya) | Meta — Compose pins, compat/channel manifest (FOO-48) |
+
+Compat: treat as **web/mcp ^0.1 require api ^0.1**; **api ^0.1 ↔ worker ^0.1** until the FOO-48 matrix lands in meta.
+
+## `/v1` surface (summary)
+
+Public (no bearer when auth is configured still applies for these):
+
+| Method | Path | Role |
+|--------|------|------|
+| `GET` | `/healthz`, `/v1/health` | Liveness |
+| `GET` | `/v1/auth/status` | Auth mode |
+| `POST` | `/v1/auth/login` | Admin / user login |
+| `GET` | `/v1/auth/sso` | SSO handoff (ForwardAuth injects headers) |
+
+Protected when `FREYA_API_TOKEN` or admin password is set (Bearer / session / Basic):
+
+| Area | Paths |
+|------|-------|
+| Agent / media | `POST /v1/assist`, `/v1/chat`, `/v1/generate`, `/v1/series`, `/v1/run` |
+| Gallery | `GET/DELETE /v1/gallery…`, remix / apply, community reproduction |
+| Models & styles | `GET /v1/models`, `/v1/styles`, `/v1/route-defaults`, `/v1/base-models` |
+| Civitai | search / lookup / images / media / models / install / jobs |
+| Settings | `GET/PUT /v1/settings`, `/v1/studio`, `/v1/generation-meta…` |
+| Auth admin | token rotate, me, logout, workspace, admin users |
+| Worker proxy | `/v1/worker/stats|start|stop|…`, assets, base-model |
+| Metrics | `GET /v1/metrics/openrouter` |
+
+Gallery image bytes and Civitai media proxy stay reachable without bearer so `<img>` tags work.
+
+## Quick start
+
+```bash
+cp .env.example .env   # set OPENROUTER_API_KEY for real LLM calls
+cargo build --release
+mkdir -p data/gallery
+./target/release/freya-api --bind 127.0.0.1:8080
+# curl -sS http://127.0.0.1:8080/healthz
+```
+
+Point a running freya-worker at `FREYA_DIFFUSION_WORKER_URL` (default in `.env.example`: `http://127.0.0.1:8091`).
+
+## Docker / Harbor
+
+```bash
+docker build -t freya-api:local .
+docker run --rm -p 8080:8080 \
+  -e OPENROUTER_API_KEY=… \
+  -e FREYA_DIFFUSION_WORKER_URL=http://host.docker.internal:8091 \
+  -v "$PWD/data/gallery:/data/gallery" \
+  freya-api:local
+```
+
+Published image name: **`library/freya-api`** (Harbor). Operator / Compose pin the tag; this repo does not own cluster manifests.
+
+## Layout
+
+| Path | Purpose |
+|------|---------|
+| `src/` | Rust Studio API |
+| `packs/` | Instruction packs + `auto-models.json` (`FREYA_PACKS_DIR`) |
+| `Dockerfile` | Harbor image (ffmpeg + binary + packs) |
+| `docs/hero.jpg` | Brand-first README hero |
+
+## Guidelines
+
+Freya is a tool: you supply keys and hardware, and you are liable for prompts and outputs. Third-party terms (OpenRouter, Civitai, Hugging Face, model licenses) still apply.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

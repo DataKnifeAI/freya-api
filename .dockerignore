@@ -1,0 +1,8 @@
+.git
+target
+.env
+.env.*
+docs
+*.md
+.github
+data
