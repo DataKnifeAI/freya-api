@@ -188,6 +188,263 @@ pub struct ConversePlan {
     pub actions: Vec<(String, Value)>,
 }
 
+/// Max interview chip groups per turn (matches interview question cap).
+pub const MAX_INTERVIEW_QUESTIONS: usize = 3;
+
+/// Normalize converse / chat `questions[]` into Workspace answer-chip objects.
+///
+/// Shape: `{ id, topic?, text, allowCustom, kind?, choices:[{id,label,value}] }`.
+/// Empty / invalid entries are dropped. Caps at [`MAX_INTERVIEW_QUESTIONS`].
+pub fn normalize_interview_questions(raw: Option<&Value>) -> Vec<Value> {
+    let Some(arr) = raw.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, q) in arr.iter().enumerate() {
+        if out.len() >= MAX_INTERVIEW_QUESTIONS {
+            break;
+        }
+        let Some(obj) = q.as_object() else {
+            continue;
+        };
+        let choices_raw = obj.get("choices").and_then(|c| c.as_array());
+        let mut choices = Vec::new();
+        if let Some(arr) = choices_raw {
+            for (j, c) in arr.iter().enumerate() {
+                let Some(cobj) = c.as_object() else {
+                    continue;
+                };
+                let label = cobj
+                    .get("label")
+                    .or_else(|| cobj.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if label.is_empty() {
+                    continue;
+                }
+                let value = cobj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(label.as_str())
+                    .to_string();
+                let id = cobj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("c{j}"));
+                choices.push(json!({
+                    "id": id,
+                    "label": label,
+                    "value": value,
+                }));
+            }
+        }
+        let text = obj
+            .get("text")
+            .or_else(|| obj.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if text.is_empty() && choices.is_empty() {
+            continue;
+        }
+        let topic = obj
+            .get("topic")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| topic.clone())
+            .unwrap_or_else(|| format!("q{i}"));
+        let allow_custom = obj
+            .get("allowCustom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("interview");
+        let mut item = json!({
+            "id": id,
+            "text": if text.is_empty() { "Pick an option".to_string() } else { text },
+            "allowCustom": allow_custom,
+            "kind": kind,
+            "choices": choices,
+        });
+        if let Some(t) = topic {
+            item["topic"] = json!(t);
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Generic Workspace chips when the model interviews without emitting `questions[]`.
+///
+/// `choices[].value` is the real answer text sent on click (same wording as the label).
+/// Prefer model-authored choices when present.
+pub fn fallback_interview_questions(draft: &GenerateDraft, flow: Flow) -> Vec<Value> {
+    if flow != Flow::Interview {
+        return Vec::new();
+    }
+    if draft.is_ready_status() || draft.status == "ready" {
+        return Vec::new();
+    }
+    if !matches!(draft.status.as_str(), "interviewing" | "idle" | "")
+        && draft.interview.pending.is_empty()
+    {
+        return Vec::new();
+    }
+    let topics: Vec<String> = if !draft.interview.pending.is_empty() {
+        draft
+            .interview
+            .pending
+            .iter()
+            .filter(|t| !t.trim().is_empty())
+            .take(MAX_INTERVIEW_QUESTIONS)
+            .cloned()
+            .collect()
+    } else if draft.status == "interviewing" {
+        vec!["setting".into()]
+    } else {
+        return Vec::new();
+    };
+    topics
+        .into_iter()
+        .filter_map(|topic| topic_question_chip(&topic))
+        .collect()
+}
+
+fn topic_question_chip(topic: &str) -> Option<Value> {
+    let key = topic.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    // (id, label); value equals label so a chip click sends the real answer text.
+    let (text, choices): (&str, &[(&str, &str)]) = match key.as_str() {
+        "setting" | "scene" | "location" => (
+            "What setting should we use?",
+            &[
+                ("outdoor", "Outdoor daylight"),
+                ("indoor", "Indoor studio"),
+                ("moody", "Moody night"),
+            ],
+        ),
+        "mood" | "atmosphere" | "vibe" => (
+            "What mood should we aim for?",
+            &[
+                ("bright", "Bright and cheerful"),
+                ("calm", "Calm and soft"),
+                ("dramatic", "Dramatic contrast"),
+            ],
+        ),
+        "framing" | "shot" | "composition" => (
+            "What framing should we use?",
+            &[
+                ("close", "Close-up"),
+                ("medium", "Medium shot"),
+                ("wide", "Wide shot"),
+            ],
+        ),
+        "pose" | "stance" => (
+            "What pose should we use?",
+            &[
+                ("standing", "Standing"),
+                ("seated", "Seated"),
+                ("action", "Action pose"),
+            ],
+        ),
+        "expression" | "face" => (
+            "What expression should we use?",
+            &[
+                ("neutral", "Neutral"),
+                ("smile", "Soft smile"),
+                ("intense", "Intense"),
+            ],
+        ),
+        "palette" | "color" | "colours" | "colors" => (
+            "What color palette should we use?",
+            &[
+                ("warm", "Warm tones"),
+                ("cool", "Cool tones"),
+                ("mono", "Muted mono"),
+            ],
+        ),
+        "size" | "format" | "aspect" => (
+            "What size or format should we use?",
+            &[
+                ("square", "Square"),
+                ("portrait", "Portrait"),
+                ("landscape", "Landscape"),
+            ],
+        ),
+        "subject" | "who" | "character" => (
+            "Who or what is the main subject?",
+            &[
+                ("solo", "Single subject"),
+                ("pair", "Two subjects"),
+                ("group", "Small group"),
+            ],
+        ),
+        _ => (
+            "What should we lock in next?",
+            &[("a", "Option A"), ("b", "Option B"), ("c", "Option C")],
+        ),
+    };
+    let choices_json: Vec<Value> = choices
+        .iter()
+        .map(|(id, label)| {
+            json!({
+                "id": id,
+                "label": label,
+                "value": label,
+            })
+        })
+        .collect();
+    Some(json!({
+        "id": key,
+        "topic": key,
+        "text": text,
+        "allowCustom": true,
+        "kind": "interview",
+        "choices": choices_json,
+    }))
+}
+
+/// Prefer model `questions`; otherwise synthesize chips for open interview topics.
+pub fn resolve_interview_questions(
+    parsed: Option<&Value>,
+    draft: &GenerateDraft,
+    flow: Flow,
+    has_generate_action: bool,
+) -> Vec<Value> {
+    if has_generate_action || flow != Flow::Interview || draft.is_ready_status() {
+        return Vec::new();
+    }
+    let from_model = normalize_interview_questions(parsed);
+    if !from_model.is_empty() {
+        return from_model;
+    }
+    fallback_interview_questions(draft, flow)
+}
+
 pub fn wants_generate_anyway(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     const KEYS: &[&str] = &[
@@ -1280,5 +1537,61 @@ mod tests {
         assert_eq!(ty, "generate_image");
         assert_eq!(args["prompt"], "pixel hero idle");
         assert_eq!(args["steps"], 28);
+    }
+
+    #[test]
+    fn normalize_interview_questions_caps_and_defaults() {
+        let raw = json!([
+            {
+                "id": "setting",
+                "topic": "setting",
+                "text": "What setting?",
+                "choices": [
+                    { "id": "a", "label": "Outdoor", "value": "example-setting-outdoor" },
+                    { "label": "Indoor" }
+                ]
+            },
+            {
+                "text": "Mood?",
+                "allowCustom": false,
+                "choices": [{ "id": "calm", "label": "Calm", "value": "example-mood-calm" }]
+            },
+            {
+                "id": "extra1",
+                "text": "Third?",
+                "choices": [{ "id": "x", "label": "X", "value": "example-option-a" }]
+            },
+            {
+                "id": "extra2",
+                "text": "Dropped by cap",
+                "choices": [{ "id": "y", "label": "Y", "value": "example-option-b" }]
+            }
+        ]);
+        let qs = normalize_interview_questions(Some(&raw));
+        assert_eq!(qs.len(), 3);
+        assert_eq!(qs[0]["allowCustom"], true);
+        assert_eq!(qs[0]["choices"][1]["value"], "Indoor");
+        assert_eq!(qs[1]["allowCustom"], false);
+        assert_eq!(qs[1]["id"], "q1");
+    }
+
+    #[test]
+    fn fallback_interview_questions_uses_generic_chips() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let qs = fallback_interview_questions(&d, Flow::Interview);
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0]["topic"], "setting");
+        assert_eq!(qs[0]["choices"][0]["value"], "Outdoor daylight");
+        assert_eq!(qs[0]["choices"][0]["label"], "Outdoor daylight");
+        assert!(qs[0]["allowCustom"].as_bool().unwrap());
+        assert!(resolve_interview_questions(None, &d, Flow::Generate, false).is_empty());
+        assert!(resolve_interview_questions(None, &d, Flow::Interview, true).is_empty());
     }
 }

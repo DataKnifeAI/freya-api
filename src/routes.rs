@@ -1262,6 +1262,8 @@ struct ParsedChatPlan {
     actions: Vec<PlannedAction>,
     flow: Option<crate::draft::Flow>,
     draft_patch: Option<serde_json::Value>,
+    /// Workspace interview answer chips (raw; normalized before response).
+    questions: Option<serde_json::Value>,
 }
 
 fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
@@ -1294,11 +1296,16 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
             .and_then(|f| f.as_str())
             .and_then(crate::draft::Flow::parse);
         let draft_patch = parsed.get("draftPatch").cloned().filter(|v| v.is_object());
+        let questions = parsed
+            .get("questions")
+            .cloned()
+            .filter(|v| v.is_array());
         return ParsedChatPlan {
             reply,
             actions,
             flow,
             draft_patch,
+            questions,
         };
     }
     // Model returned prose — keep it, infer tools from user intent.
@@ -1315,6 +1322,7 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
         actions,
         flow: None,
         draft_patch: None,
+        questions: None,
     }
 }
 
@@ -2057,52 +2065,64 @@ async fn execute_chat_action(
             }
         }
         "civitai_images" => {
-            let model_id = json_i64(action.args.get("modelId"));
-            let version_id = json_i64(action.args.get("modelVersionId"));
-            if model_id.filter(|n| *n > 0).is_none() {
+            let mut args = action.args.clone();
+            enrich_civitai_images_args(&mut args, pinned);
+            let model_id = json_i64(args.get("modelId"));
+            let version_id = json_i64(args.get("modelVersionId"));
+            if model_id.filter(|n| *n > 0).is_none() && version_id.filter(|n| *n > 0).is_none()
+            {
                 return json!({
                     "type": ty,
                     "status": "error",
-                    "args": action.args,
-                    "error": "modelId is required"
+                    "args": args,
+                    "error": "modelId or modelVersionId is required (pin a LoRA or pass ids)"
                 });
             }
-            let limit = action
-                .args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as u32;
-            let cursor = action.args.get("cursor").and_then(|v| v.as_str());
-            let page_no = action
-                .args
-                .get("page")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
+            let cursor = args.get("cursor").and_then(|v| v.as_str());
+            let page_no = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tags = parse_civitai_image_tags(args.get("tags"));
             let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
             match load_community_images(
-                state, model_id, version_id, allow_nsfw, limit, cursor, page_no,
+                state,
+                model_id,
+                version_id,
+                allow_nsfw,
+                limit,
+                cursor,
+                page_no,
+                query.as_deref(),
+                &tags,
             )
             .await
             {
                 Ok(page) => json!({
                     "type": ty,
                     "status": "executed",
-                    "args": action.args,
+                    "args": args,
                     "result": {
                         "modelId": model_id,
                         "modelVersionId": version_id,
+                        "query": query,
+                        "tags": tags,
                         "nsfw": allow_nsfw,
                         "count": page.items.len(),
                         "items": page.items,
                         "nextCursor": page.next_cursor,
                         "nextPage": page.next_page,
-                        "note": "Community image posts. Pass nextCursor or nextPage for another page. Does not download or generate."
+                        "note": "Community image posts. Optional query/tags narrow by prompt. Pass nextCursor or nextPage for another page. Does not download or generate."
                     }
                 }),
                 Err(e) => json!({
                     "type": ty,
                     "status": "error",
-                    "args": action.args,
+                    "args": args,
                     "error": e.to_string()
                 }),
             }
@@ -4406,6 +4426,7 @@ async fn chat_run(
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
     let mut converse_draft_patch: Option<Value> = None;
+    let mut converse_questions: Option<Value> = None;
     let mut draft_applied = false;
 
     // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
@@ -4626,6 +4647,7 @@ async fn chat_run(
                     actions,
                     flow: Some(flow),
                     draft_patch: None,
+                    questions: None,
                 }
             }
         };
@@ -4654,6 +4676,7 @@ async fn chat_run(
             }
         }
         converse_draft_patch = parsed.draft_patch;
+        converse_questions = parsed.questions;
         (parsed.reply, parsed.actions)
     };
 
@@ -4715,6 +4738,35 @@ async fn chat_run(
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
         stamp_gen_args(&mut args, &req.message);
         planned.push(PlannedAction { action_type, args });
+    }
+
+    // Auto / YOLO: draft-ready with a scene and no generate yet → continue into generate.
+    // Plan still pauses (UI Generate / Confirm). Bare post-image acks, pin/install, and
+    // pure guidance ("which LoRA?") stay quiet — freya-web continue remains a safety net.
+    if !req.confirm
+        && matches!(mode.as_str(), "auto" | "yolo")
+        && draft.is_ready_status()
+        && draft.has_scene()
+        && !bare_ack_after_image
+        && !crate::draft::looks_like_asset_tool_intent(&req.message)
+        && !planned.iter().any(|a| {
+            matches!(
+                a.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            )
+        })
+        && (!crate::router::message_is_chat_not_media(&req.message)
+            || crate::draft::wants_generate_anyway(&req.message)
+            || crate::draft::is_ready_confirm(&req.message))
+    {
+        flow = crate::draft::Flow::Generate;
+        draft.status = "ready".into();
+        let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
+        stamp_gen_args(&mut args, &req.message);
+        planned.push(PlannedAction { action_type, args });
+        if reply.trim().is_empty() || reply.contains("Happy to talk") {
+            reply = "On it — I’ll make that image for you.".into();
+        }
     }
 
     // If converse produced no generate but we classified generate/iterate with a
@@ -5022,11 +5074,35 @@ async fn chat_run(
         draft.status = "ready".into();
     }
 
+    let has_generate_action = action_results.iter().any(|ar| {
+        matches!(
+            ar.get("type").and_then(|t| t.as_str()),
+            Some("generate_image" | "generate_video" | "run_session")
+        )
+    }) || planned.iter().any(|a| {
+        matches!(
+            a.action_type.as_str(),
+            "generate_image" | "generate_video" | "run_session"
+        )
+    });
+    // Interview answer chips for Workspace. Clear when generating / confirming / ready.
+    let questions = if req.confirm || (pending_confirmation && has_generate_action) {
+        Vec::new()
+    } else {
+        crate::draft::resolve_interview_questions(
+            converse_questions.as_ref(),
+            &draft,
+            flow,
+            has_generate_action || !artifacts.is_empty(),
+        )
+    };
+
     Ok(json!({
         "reply": reply,
         "actions": action_results,
         "pendingConfirmation": pending_confirmation,
         "question": question,
+        "questions": questions,
         "ideas": ideas,
         "loras": loras,
         "civitaiQuery": if civitai_query.is_empty() { Value::Null } else { json!(civitai_query) },
@@ -7121,6 +7197,12 @@ pub struct CivitaiImagesQuery {
     /// Page number when metadata has `nextPage` and no cursor.
     #[serde(default)]
     pub page: Option<u32>,
+    /// Free-text subject / scene query (prompt match).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Comma-separated tag names or numeric Civitai tag ids.
+    #[serde(default)]
+    pub tags: Option<String>,
 }
 
 fn json_i64(v: Option<&serde_json::Value>) -> Option<i64> {
@@ -7235,15 +7317,94 @@ async fn load_community_images(
     limit: u32,
     cursor: Option<&str>,
     page: Option<u32>,
+    query: Option<&str>,
+    tags: &[String],
 ) -> Result<crate::civitai::CommunityImagePage, anyhow::Error> {
     let mut page = {
         let civ = state.civitai.read().await;
-        civ.community_images(model_id, version_id, allow_nsfw, limit, cursor, page)
-            .await?
+        civ.community_images_filtered(crate::civitai::CommunityImagesFilter {
+            model_id,
+            version_id,
+            allow_nsfw,
+            limit,
+            cursor,
+            page,
+            query,
+            tags,
+        })
+        .await?
     };
     let inventory = studio_inventory(state).await;
     crate::civitai::annotate_community_images(&mut page.items, &inventory);
     Ok(page)
+}
+
+fn parse_civitai_image_tags(v: Option<&Value>) -> Vec<String> {
+    let Some(v) = v else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                } else if let Some(n) = item.as_i64().filter(|n| *n > 0) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+        Value::String(s) => {
+            for part in s.split([',', '|', ';']) {
+                let t = part.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64().filter(|n| *n > 0) {
+                out.push(i.to_string());
+            }
+        }
+        _ => {}
+    }
+    out.truncate(8);
+    out
+}
+
+/// Fill missing LoRA model/version ids from session pins when the model omitted them.
+///
+/// Does **not** invent a `query` from pin display names / filenames — when ids are
+/// present (or filled here), the gallery is already scoped; a local name filter would
+/// over-drop community posts whose prompts do not echo the pin string.
+fn enrich_civitai_images_args(args: &mut Value, pinned: &[LoraIn]) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let has_model = json_i64(obj.get("modelId")).filter(|n| *n > 0).is_some();
+    let has_version = json_i64(obj.get("modelVersionId"))
+        .filter(|n| *n > 0)
+        .is_some();
+    if has_model && has_version {
+        return;
+    }
+    // Prefer one pin that already carries ids so modelId/versionId stay paired.
+    let Some(pin) = pinned.iter().find(|l| {
+        l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
+    }) else {
+        return;
+    };
+    if !has_model {
+        if let Some(mid) = pin.model_id.filter(|n| *n > 0) {
+            obj.insert("modelId".into(), json!(mid));
+        }
+    }
+    if !has_version {
+        if let Some(vid) = pin.version_id.filter(|n| *n > 0) {
+            obj.insert("modelVersionId".into(), json!(vid));
+        }
+    }
 }
 
 /// Community images for the model or version in context. Pages follow Civitai's cursor.
@@ -7260,6 +7421,11 @@ pub async fn civitai_images(
     }
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     let limit = q.limit.unwrap_or(20);
+    let tags = q
+        .tags
+        .as_deref()
+        .map(|s| parse_civitai_image_tags(Some(&json!(s))))
+        .unwrap_or_default();
     let page = load_community_images(
         &state,
         model_id,
@@ -7268,19 +7434,23 @@ pub async fn civitai_images(
         limit,
         q.cursor.as_deref(),
         q.page,
+        q.query.as_deref(),
+        &tags,
     )
     .await
     .map_err(ApiError::from)?;
     Ok(Json(json!({
         "modelId": model_id,
         "modelVersionId": version_id,
+        "query": q.query,
+        "tags": tags,
         "nsfw": allow_nsfw,
         "count": page.items.len(),
         "items": page.items,
         "nextCursor": page.next_cursor,
         "nextPage": page.next_page,
         "upstream": "https://civitai.com/api/v1/images",
-        "note": "Community image posts. Pass nextCursor or nextPage for another page. Does not download or generate."
+        "note": "Community image posts. Optional query/tags narrow by prompt. Pass nextCursor or nextPage for another page. Does not download or generate."
     })))
 }
 
@@ -8468,6 +8638,64 @@ mod route_footer_tests {
             parse_pin_scale_from_message("pin the lora without a number"),
             None
         );
+    }
+
+    #[test]
+    fn parse_chat_plan_keeps_interview_questions() {
+        let text = r#"{
+          "reply": "What setting should we use?",
+          "flow": "interview",
+          "draftPatch": { "status": "interviewing", "interview": { "pending": ["setting"] } },
+          "questions": [{
+            "id": "setting",
+            "topic": "setting",
+            "text": "What setting should we use?",
+            "allowCustom": true,
+            "choices": [
+              { "id": "outdoor", "label": "Outdoor daylight", "value": "Outdoor daylight" }
+            ]
+          }],
+          "actions": []
+        }"#;
+        let parsed = parse_chat_plan(text, "help me make an example scene");
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+        let qs = crate::draft::normalize_interview_questions(parsed.questions.as_ref());
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0]["choices"][0]["value"], "Outdoor daylight");
+    }
+
+    #[test]
+    fn enrich_civitai_images_args_from_pins() {
+        let mut args = json!({});
+        let pins = vec![
+            LoraIn {
+                name: "other-named-pin".into(),
+                scale: 1.0,
+                path: None,
+                base_model: None,
+                version_id: None,
+                model_id: None,
+            },
+            LoraIn {
+                name: "example-lora".into(),
+                scale: 0.8,
+                path: Some("loras/example-lora.safetensors".into()),
+                base_model: Some("ExampleFamily".into()),
+                version_id: Some(2002),
+                model_id: Some(1001),
+            },
+        ];
+        enrich_civitai_images_args(&mut args, &pins);
+        assert_eq!(args["modelId"], 1001);
+        assert_eq!(args["modelVersionId"], 2002);
+        // Ids already scope the gallery — do not invent a pin-name query filter.
+        assert!(args.get("query").is_none());
+        // When ids are already set, leave query alone (even if empty).
+        let mut scoped = json!({ "modelId": 1001, "modelVersionId": 2002 });
+        enrich_civitai_images_args(&mut scoped, &pins);
+        assert!(scoped.get("query").is_none());
+        let tags = parse_civitai_image_tags(Some(&json!(["example-tag", 12, ""])));
+        assert_eq!(tags, vec!["example-tag".to_string(), "12".to_string()]);
     }
 
     #[test]

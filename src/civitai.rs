@@ -157,6 +157,21 @@ pub struct CommunityImagePage {
     pub next_page: Option<u32>,
 }
 
+/// Filters for [`CivitaiClient::community_images_filtered`].
+#[derive(Debug, Clone)]
+pub struct CommunityImagesFilter<'a> {
+    pub model_id: Option<i64>,
+    pub version_id: Option<i64>,
+    pub allow_nsfw: bool,
+    pub limit: u32,
+    pub cursor: Option<&'a str>,
+    pub page: Option<u32>,
+    /// Free-text subject / scene query (matched against prompt client-side).
+    pub query: Option<&'a str>,
+    /// Tag names or numeric Civitai tag ids. Numeric ids go upstream; names filter locally.
+    pub tags: &'a [String],
+}
+
 /// First page is about 20. Civitai accepts up to 200; keep a smaller ceiling.
 /// Also the max for Freya's `/v1/civitai/search` result cap (`freya.civitaiSearchLimit`).
 const COMMUNITY_IMAGE_LIMIT_MAX: u32 = 100;
@@ -645,32 +660,90 @@ impl CivitaiClient {
         cursor: Option<&str>,
         page: Option<u32>,
     ) -> Result<CommunityImagePage> {
-        let model_id = model_id.filter(|n| *n > 0);
-        let version_id = version_id.filter(|n| *n > 0);
-        if model_id.is_none() && version_id.is_none() {
-            return Err(anyhow!("modelId or modelVersionId is required"));
-        }
-        let limit = limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
-        let cursor = clean_image_cursor(cursor);
-        let page = if cursor.is_some() {
-            None
-        } else {
-            page.filter(|n| *n > 0 && *n <= 10_000)
-        };
-        let url = images_list_url(
+        self.community_images_filtered(CommunityImagesFilter {
             model_id,
             version_id,
             allow_nsfw,
             limit,
-            cursor.as_deref(),
+            cursor,
             page,
-        );
-        let v = self
-            .get_public_json(&url)
-            .await
-            .context("civitai community images")?;
-        let mut items = parse_community_images_limited(&v, version_id, allow_nsfw, limit as usize);
-        items = dedupe_community_images(items);
+            query: None,
+            tags: &[],
+        })
+        .await
+    }
+
+    /// Community posts with optional LoRA/model filter plus query/tag narrowing.
+    pub async fn community_images_filtered(
+        &self,
+        filter: CommunityImagesFilter<'_>,
+    ) -> Result<CommunityImagePage> {
+        let model_id = filter.model_id.filter(|n| *n > 0);
+        let version_id = filter.version_id.filter(|n| *n > 0);
+        if model_id.is_none() && version_id.is_none() {
+            return Err(anyhow!("modelId or modelVersionId is required"));
+        }
+        let limit = filter.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
+        let tag_ids = numeric_tag_ids(filter.tags);
+        let local_filter = filter.query.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            || filter
+                .tags
+                .iter()
+                .any(|t| !t.trim().is_empty() && t.parse::<i64>().is_err());
+
+        let (mut items, next_cursor, next_page) = if local_filter {
+            // Walk upstream pages until we fill `limit` matches (or exhaust / hit a walk cap).
+            // Never return an unfiltered nextCursor after truncating filtered surplus — that
+            // would skip already-matched posts on the next client page.
+            let start_cursor = clean_image_cursor(filter.cursor);
+            let start_page = if start_cursor.is_some() {
+                None
+            } else {
+                filter.page.filter(|n| *n > 0 && *n <= 10_000)
+            };
+            self.community_images_filtered_walk(
+                model_id,
+                version_id,
+                filter.allow_nsfw,
+                limit,
+                start_cursor,
+                start_page,
+                &tag_ids,
+                filter.query,
+                filter.tags,
+            )
+            .await?
+        } else {
+            let cursor = clean_image_cursor(filter.cursor);
+            let page = if cursor.is_some() {
+                None
+            } else {
+                filter.page.filter(|n| *n > 0 && *n <= 10_000)
+            };
+            let url = images_list_url_filtered(
+                model_id,
+                version_id,
+                filter.allow_nsfw,
+                limit,
+                cursor.as_deref(),
+                page,
+                &tag_ids,
+            );
+            let v = self
+                .get_public_json(&url)
+                .await
+                .context("civitai community images")?;
+            let mut items =
+                parse_community_images_limited(&v, version_id, filter.allow_nsfw, limit as usize);
+            items = dedupe_community_images(items);
+            let (next_cursor, next_page) = if items.is_empty() {
+                (None, None)
+            } else {
+                images_next(&v)
+            };
+            (items, next_cursor, next_page)
+        };
+
         // Hash/version enrich is best-effort and yields when the shared gate is busy so
         // the listing itself is not starved into "rate limit exceeds request deadline".
         if self.gate.should_defer_background() {
@@ -678,16 +751,102 @@ impl CivitaiClient {
         } else {
             self.fill_resource_ids(&mut items).await;
         }
-        let (next_cursor, next_page) = if items.is_empty() {
-            (None, None)
-        } else {
-            images_next(&v)
-        };
         Ok(CommunityImagePage {
             items,
             next_cursor,
             next_page,
         })
+    }
+
+    /// Collect up to `limit` locally filtered matches across a few upstream pages.
+    #[allow(clippy::too_many_arguments)]
+    async fn community_images_filtered_walk(
+        &self,
+        model_id: Option<i64>,
+        version_id: Option<i64>,
+        allow_nsfw: bool,
+        limit: u32,
+        start_cursor: Option<String>,
+        start_page: Option<u32>,
+        tag_ids: &[i64],
+        query: Option<&str>,
+        tags: &[String],
+    ) -> Result<(Vec<CommunityImage>, Option<String>, Option<u32>)> {
+        /// Cap how many upstream pages we scan for one client page of filtered results.
+        const WALK_CAP: u32 = 5;
+        let fetch_limit = (limit.saturating_mul(2)).clamp(limit, COMMUNITY_IMAGE_LIMIT_MAX);
+        let mut acc: Vec<CommunityImage> = Vec::new();
+        let mut cursor = start_cursor;
+        let mut page = if cursor.is_some() { None } else { start_page };
+        let mut upstream_next_cursor: Option<String> = None;
+        let mut upstream_next_page: Option<u32> = None;
+        let mut discarded_surplus = false;
+
+        for _ in 0..WALK_CAP {
+            let url = images_list_url_filtered(
+                model_id,
+                version_id,
+                allow_nsfw,
+                fetch_limit,
+                cursor.as_deref(),
+                page,
+                tag_ids,
+            );
+            let v = self
+                .get_public_json(&url)
+                .await
+                .context("civitai community images")?;
+            let mut batch =
+                parse_community_images_limited(&v, version_id, allow_nsfw, fetch_limit as usize);
+            batch = dedupe_community_images(batch);
+            batch = filter_community_images_by_context(batch, query, tags);
+
+            let (next_c, next_p) = images_next(&v);
+            upstream_next_cursor = next_c;
+            upstream_next_page = next_p;
+
+            if batch.is_empty() {
+                if upstream_next_cursor.is_none() && upstream_next_page.is_none() {
+                    break;
+                }
+                cursor = upstream_next_cursor.clone();
+                page = if cursor.is_some() {
+                    None
+                } else {
+                    upstream_next_page
+                };
+                continue;
+            }
+
+            let need = (limit as usize).saturating_sub(acc.len());
+            if batch.len() > need {
+                acc.extend(batch.into_iter().take(need));
+                discarded_surplus = true;
+                break;
+            }
+            acc.extend(batch);
+            if acc.len() >= limit as usize {
+                break;
+            }
+            if upstream_next_cursor.is_none() && upstream_next_page.is_none() {
+                break;
+            }
+            cursor = upstream_next_cursor.clone();
+            page = if cursor.is_some() {
+                None
+            } else {
+                upstream_next_page
+            };
+        }
+
+        let (next_cursor, next_page) = filtered_images_next_page(
+            acc.len(),
+            limit as usize,
+            discarded_surplus,
+            upstream_next_cursor,
+            upstream_next_page,
+        );
+        Ok((acc, next_cursor, next_page))
     }
 
     /// Fill Civitai version ids for generation resources that only named a hash,
@@ -1423,6 +1582,18 @@ fn images_list_url(
     cursor: Option<&str>,
     page: Option<u32>,
 ) -> String {
+    images_list_url_filtered(model_id, version_id, allow_nsfw, limit, cursor, page, &[])
+}
+
+fn images_list_url_filtered(
+    model_id: Option<i64>,
+    version_id: Option<i64>,
+    allow_nsfw: bool,
+    limit: u32,
+    cursor: Option<&str>,
+    page: Option<u32>,
+    tag_ids: &[i64],
+) -> String {
     let limit = limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
     let mut url =
         format!("https://civitai.com/api/v1/images?limit={limit}&withMeta=true&type=image");
@@ -1437,6 +1608,16 @@ fn images_list_url(
     if let Some(id) = version_id {
         url.push_str(&format!("&modelVersionId={id}"));
     }
+    if !tag_ids.is_empty() {
+        // Civitai `tags` expects comma-separated numeric tag ids (all-of).
+        let joined = tag_ids
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        url.push_str("&tags=");
+        url.push_str(&joined);
+    }
     if let Some(cursor) = clean_image_cursor(cursor) {
         url.push_str("&cursor=");
         url.push_str(&urlencoding_lite(&cursor));
@@ -1444,6 +1625,93 @@ fn images_list_url(
         url.push_str(&format!("&page={page}"));
     }
     url
+}
+
+fn numeric_tag_ids(tags: &[String]) -> Vec<i64> {
+    tags.iter()
+        .filter_map(|t| {
+            let s = t.trim();
+            if s.is_empty() {
+                return None;
+            }
+            s.parse::<i64>().ok().filter(|n| *n > 0)
+        })
+        .collect()
+}
+
+/// Pagination after local query/tag filtering.
+///
+/// If we discarded already-matched surplus to fit `limit`, do not return upstream next
+/// (that would skip those matches). Otherwise only continue when the client page is full
+/// and upstream still has more to scan.
+fn filtered_images_next_page(
+    matched: usize,
+    limit: usize,
+    discarded_surplus: bool,
+    upstream_next_cursor: Option<String>,
+    upstream_next_page: Option<u32>,
+) -> (Option<String>, Option<u32>) {
+    if discarded_surplus {
+        return (None, None);
+    }
+    if matched >= limit && (upstream_next_cursor.is_some() || upstream_next_page.is_some()) {
+        (upstream_next_cursor, upstream_next_page)
+    } else {
+        (None, None)
+    }
+}
+
+/// Narrow community posts by free-text `query` and non-numeric tag names (prompt match).
+pub fn filter_community_images_by_context(
+    items: Vec<CommunityImage>,
+    query: Option<&str>,
+    tags: &[String],
+) -> Vec<CommunityImage> {
+    let q = query.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let name_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty() && t.parse::<i64>().is_err())
+        .take(8)
+        .collect();
+    if q.is_empty() && name_tags.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|img| {
+            let hay = community_image_haystack(img);
+            if !q.is_empty() {
+                let words: Vec<&str> = q.split_whitespace().filter(|w| w.len() >= 2).collect();
+                if !words.is_empty() && !words.iter().any(|w| hay.contains(w)) {
+                    return false;
+                }
+            }
+            if !name_tags.is_empty() && !name_tags.iter().any(|t| hay.contains(t)) {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+fn community_image_haystack(img: &CommunityImage) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = &img.prompt {
+        parts.push(p.as_str());
+    }
+    if let Some(u) = &img.username {
+        parts.push(u.as_str());
+    }
+    if let Some(c) = &img.checkpoint {
+        parts.push(c.as_str());
+    }
+    for r in &img.resources {
+        if !r.name.is_empty() {
+            parts.push(r.name.as_str());
+        }
+    }
+    parts.join(" ").to_ascii_lowercase()
 }
 
 fn parse_community_images(
@@ -2456,6 +2724,92 @@ mod tests {
     }
 
     #[test]
+    fn filtered_images_next_page_skips_broken_cursors() {
+        assert_eq!(
+            filtered_images_next_page(20, 20, true, Some("c1".into()), None),
+            (None, None),
+            "surplus truncate must not advertise upstream next"
+        );
+        assert_eq!(
+            filtered_images_next_page(0, 20, false, Some("c1".into()), None),
+            (None, None),
+            "empty filtered page must not clear the walk by advertising next alone"
+        );
+        assert_eq!(
+            filtered_images_next_page(20, 20, false, Some("c2".into()), None),
+            (Some("c2".into()), None)
+        );
+        assert_eq!(
+            filtered_images_next_page(5, 20, false, None, Some(3)),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn community_images_filter_by_query_and_tag_names() {
+        let items = vec![
+            CommunityImage {
+                id: 1,
+                post_id: None,
+                prompt: Some("example-subject outdoor daylight".into()),
+                negative_prompt: None,
+                sampler: None,
+                steps: None,
+                cfg: None,
+                seed: None,
+                clip_skip: None,
+                size: None,
+                url: None,
+                thumbnail_url: None,
+                media_type: Some("image".into()),
+                username: None,
+                nsfw: false,
+                nsfw_level: None,
+                civitai_url: "https://civitai.com/images/1".into(),
+                resources: vec![],
+                model_version_ids: vec![],
+                checkpoint: None,
+                checkpoint_installed: false,
+                checkpoint_different: false,
+                missing_resources: vec![],
+            },
+            CommunityImage {
+                id: 2,
+                post_id: None,
+                prompt: Some("unrelated indoor still".into()),
+                negative_prompt: None,
+                sampler: None,
+                steps: None,
+                cfg: None,
+                seed: None,
+                clip_skip: None,
+                size: None,
+                url: None,
+                thumbnail_url: None,
+                media_type: Some("image".into()),
+                username: None,
+                nsfw: false,
+                nsfw_level: None,
+                civitai_url: "https://civitai.com/images/2".into(),
+                resources: vec![],
+                model_version_ids: vec![],
+                checkpoint: None,
+                checkpoint_installed: false,
+                checkpoint_different: false,
+                missing_resources: vec![],
+            },
+        ];
+        let filtered = filter_community_images_by_context(
+            items,
+            Some("example-subject"),
+            &["example-tag".into(), "outdoor".into()],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+        assert_eq!(numeric_tag_ids(&["12".into(), "example-tag".into(), "0".into()]), vec![12]);
+    }
+
+    #[test]
     fn community_images_dedupe_id_and_canonical_url() {
         let items = vec![
             CommunityImage {
@@ -2751,17 +3105,17 @@ mod tests {
     #[test]
     fn parse_card_prefers_still_thumbnail_when_showcase_leads_with_video() {
         let item = json!({
-            "id": 1319790,
-            "name": "Frankie Foster",
+            "id": 1001,
+            "name": "example-lora",
             "type": "LORA",
             "nsfw": false,
-            "creator": { "username": "YeiyeiArt" },
+            "creator": { "username": "example-creator" },
             "modelVersions": [{
-                "id": 1490040,
-                "name": "Illustrious",
+                "id": 2002,
+                "name": "ExampleFamily",
                 "files": [{
                     "id": 1,
-                    "name": "frankie.safetensors",
+                    "name": "example-lora.safetensors",
                     "primary": true,
                     "downloadUrl": "https://civitai.com/api/download/models/1"
                 }],
@@ -2794,24 +3148,24 @@ mod tests {
     #[test]
     fn soft_nsfw_level_stays_on_com_and_keeps_recommended_checkpoint() {
         let item = json!({
-            "id": 1319790,
-            "name": "Frankie Foster",
+            "id": 1001,
+            "name": "example-lora",
             "type": "LORA",
             "nsfw": false,
             "nsfwLevel": 3,
-            "tags": [{"name": "character"}, {"name": "adventure time"}],
+            "tags": [{"name": "character"}, {"name": "example-tag"}],
             "modelVersions": [{
-                "id": 1490040,
-                "name": "-Illustrious XL-",
-                "baseModel": "Illustrious",
+                "id": 2002,
+                "name": "-ExampleFamily-",
+                "baseModel": "ExampleFamily",
                 "files": [],
                 "recommendedResources": [{
-                    "id": 1410435,
+                    "id": 3003,
                     "name": "v11.0",
-                    "baseModel": "Illustrious",
+                    "baseModel": "ExampleFamily",
                     "model": {
-                        "id": 827184,
-                        "name": "WAI-illustrious-SDXL",
+                        "id": 4004,
+                        "name": "example-checkpoint",
                         "type": "Checkpoint",
                         "nsfw": true
                     }
@@ -2822,21 +3176,21 @@ mod tests {
         // Soft (level 3) stays on .com — do not force .red.
         assert_eq!(
             detail.civitai_url.as_deref(),
-            Some("https://civitai.com/models/1319790?modelVersionId=1490040")
+            Some("https://civitai.com/models/1001?modelVersionId=2002")
         );
         assert!(detail.nsfw); // still flagged for Freya hide-NSFW filter
         assert_eq!(detail.nsfw_level, Some(3));
         assert_eq!(
             detail.tags.as_deref(),
-            Some(["character".to_string(), "adventure time".to_string()].as_slice())
+            Some(["character".to_string(), "example-tag".to_string()].as_slice())
         );
         assert_eq!(detail.recommended_resources.len(), 1);
         let rec = &detail.recommended_resources[0];
-        assert_eq!(rec.id, 827184);
-        assert_eq!(rec.name, "WAI-illustrious-SDXL");
+        assert_eq!(rec.id, 4004);
+        assert_eq!(rec.name, "example-checkpoint");
         assert_eq!(rec.resource_type, "Checkpoint");
-        assert_eq!(rec.model_version_id, Some(1410435));
-        assert_eq!(rec.base_model.as_deref(), Some("Illustrious"));
+        assert_eq!(rec.model_version_id, Some(3003));
+        assert_eq!(rec.base_model.as_deref(), Some("ExampleFamily"));
         assert!(rec.nsfw);
         assert!(filter_recommended(&detail.recommended_resources, false).is_empty());
         assert_eq!(
@@ -2913,19 +3267,29 @@ mod tests {
 
     #[test]
     fn community_images_keep_prompt_meta_and_color_the_link() {
-        let sfw_url = images_list_url(Some(1319790), Some(1490040), false, 40, None, None);
+        let sfw_url = images_list_url(Some(1001), Some(2002), false, 40, None, None);
         assert!(sfw_url.starts_with("https://civitai.com/api/v1/images?"));
         assert!(sfw_url.contains("withMeta=true"));
         assert!(sfw_url.contains("nsfw=false"));
         assert!(sfw_url.contains("browsingLevel=1"));
-        assert!(sfw_url.contains("modelId=1319790"));
-        assert!(sfw_url.contains("modelVersionId=1490040"));
+        assert!(sfw_url.contains("modelId=1001"));
+        assert!(sfw_url.contains("modelVersionId=2002"));
         assert!(sfw_url.contains("limit=40"));
         assert!(!sfw_url.contains("cursor="));
         assert!(!sfw_url.contains("mcp.civitai.com"));
-        let mature = images_list_url(Some(1319790), Some(1490040), true, 12, None, None);
+        let mature = images_list_url(Some(1001), Some(2002), true, 12, None, None);
         assert!(mature.contains("browsingLevel=31"));
         assert!(!mature.contains("nsfw=true"));
+        let tagged = images_list_url_filtered(
+            Some(1001),
+            Some(2002),
+            false,
+            24,
+            None,
+            None,
+            &[12, 34],
+        );
+        assert!(tagged.contains("tags=12,34"));
 
         let payload = json!({
             "items": [
@@ -2951,7 +3315,7 @@ mod tests {
                         "Size": "768x1024",
                         "Model": "example-checkpoint",
                         "resources": [
-                            {"name": "FrankieXL", "type": "lora", "weight": 1},
+                            {"name": "example-lora", "type": "lora", "weight": 1},
                             {"name": "example-checkpoint", "type": "checkpoint", "weight": 1}
                         ]
                     }
@@ -3002,7 +3366,7 @@ mod tests {
             "https://civitai.com/images/11?modelVersionId=1490040"
         );
         assert!(!sfw[0].nsfw);
-        assert!(sfw[0].resources.iter().any(|r| r.name == "FrankieXL"));
+        assert!(sfw[0].resources.iter().any(|r| r.name == "example-lora"));
         assert_eq!(
             sfw[0]
                 .resources
@@ -3086,7 +3450,7 @@ mod tests {
         assert!(known_base[0]
             .missing_resources
             .iter()
-            .any(|r| r.name == "FrankieXL" && r.installable == Some(false)));
+            .any(|r| r.name == "example-lora" && r.installable == Some(false)));
     }
 
     #[test]
@@ -3099,12 +3463,12 @@ mod tests {
                 "nsfwLevel": "None",
                 "url": "https://image.civitai.com/x/abc/original=true/abc.jpeg",
                 "meta": {
-                    "prompt": "FrankieFosterSC, red hair",
+                    "prompt": "example-subject, red hair",
                     "Model": "waiNSFWIllustrious_v100",
                     "Model hash": "7e87327f89",
-                    "hashes": { "model": "7e87327f89", "lora:FrankieXL": "3480fafddb0f" },
+                    "hashes": { "model": "7e87327f89", "lora:example-lora": "3480fafddb0f" },
                     "resources": [
-                        {"hash": "3480fafddb0f", "name": "FrankieXL", "type": "lora", "weight": 1},
+                        {"hash": "3480fafddb0f", "name": "example-lora", "type": "lora", "weight": 1},
                         {"hash": "7e87327f89", "name": "waiNSFWIllustrious_v100", "type": "model"},
                         {"name": "unused", "type": "lora", "weight": 0}
                     ]
@@ -3142,7 +3506,7 @@ mod tests {
         let lora = items[0]
             .resources
             .iter()
-            .find(|r| r.name == "FrankieXL")
+            .find(|r| r.name == "example-lora")
             .unwrap();
         assert_eq!(lora.hash.as_deref(), Some("3480fafddb0f"));
         assert!(items[0].resources.iter().all(|r| r.name != "unused"));
@@ -3215,18 +3579,18 @@ mod tests {
         let missing_lora = items[0]
             .missing_resources
             .iter()
-            .find(|r| r.name == "FrankieXL")
+            .find(|r| r.name == "example-lora")
             .unwrap();
         assert_eq!(missing_lora.installable, Some(false));
         assert_eq!(
             missing_lora.dest_path.as_deref(),
-            Some("loras/FrankieXL.safetensors")
+            Some("loras/example-lora.safetensors")
         );
 
         items[0]
             .resources
             .iter_mut()
-            .find(|r| r.name == "FrankieXL")
+            .find(|r| r.name == "example-lora")
             .unwrap()
             .model_version_id = Some(1490040);
         let other = InstalledAssetMatch {
@@ -3262,7 +3626,7 @@ mod tests {
         assert!(items[0]
             .missing_resources
             .iter()
-            .any(|r| r.name == "FrankieXL" && r.installable == Some(true)));
+            .any(|r| r.name == "example-lora" && r.installable == Some(true)));
 
         let mut named = parse_community_images(
             &json!({
