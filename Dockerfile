@@ -5,12 +5,12 @@
 # UID 65532 matches previous distroless nonroot and gallery PVC ownership.
 #
 # cargo-chef: cook deps when Cargo.lock unchanged; only recompile crate sources
-# on typical main pushes. Stay on the rust:1.88 image toolchain — do not COPY
+# on typical main pushes. Stay on the rust:1.89 image toolchain — do not COPY
 # rust-toolchain.toml (channel=stable + components) or rustup re-downloads on
 # every planner rebuild. Do NOT add a `# syntax=docker/dockerfile:…` line
 # (GitLab rootless buildkit — moby/buildkit#4073 / #4556).
 
-FROM rust:1.88-bookworm AS chef
+FROM rust:1.89-bookworm AS chef
 WORKDIR /src
 RUN cargo install cargo-chef --locked --version 0.1.72
 
