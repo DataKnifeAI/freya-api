@@ -4896,18 +4896,38 @@ async fn chat_run(
     };
 
     let answered_before_patch = draft.interview.answered.clone();
+    let pending_before_patch = draft.interview.pending.clone();
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
-    // Only a newly recorded answered topic counts as "already advanced".
-    // Models often rewrite `pending` every interview turn without answering —
-    // that must not skip freeform mark_topic_answered.
+    // Newly recorded answered topic → patch already handled this turn's answer.
     let patch_recorded_answer = draft.interview.answered.iter().any(|a| {
         let key = crate::draft::normalize_topic_key(a);
         !answered_before_patch
             .iter()
             .any(|b| crate::draft::normalize_topic_key(b) == key)
     });
+    // Model sometimes drops the current pending topic without adding it to answered.
+    // Treat that as handled and promote it into answered so freeform does not mark
+    // the *next* sibling (which would skip that question).
+    // Pending-only reorders/rewrites that keep the prior first topic do not count.
+    let first_before = pending_before_patch
+        .first()
+        .map(|t| crate::draft::normalize_topic_key(t))
+        .filter(|t| !t.is_empty());
+    let first_pending_dropped = first_before.as_ref().is_some_and(|key| {
+        !draft
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == *key)
+    });
+    if first_pending_dropped {
+        if let Some(key) = first_before.as_deref() {
+            crate::draft::mark_topic_answered(&mut draft, key);
+        }
+    }
+    let patch_handled_answer = patch_recorded_answer || first_pending_dropped;
     let explicit_topic = req
         .answered_topic
         .as_deref()
@@ -4915,10 +4935,10 @@ async fn chat_run(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     // Fast-paths already applied once; skip a second pass that would double-append deltas.
-    // When draftPatch added an answered topic or a Workspace chip sent answeredTopic,
-    // do not also pop pending[0] (that would skip the next sibling question).
+    // When draftPatch handled the answer (answered entry or dropped first pending) or a
+    // Workspace chip sent answeredTopic, do not also pop the new pending[0].
     if !draft_applied {
-        let advance_pending = explicit_topic.is_none() && !patch_recorded_answer;
+        let advance_pending = explicit_topic.is_none() && !patch_handled_answer;
         draft = crate::draft::apply_message_with(
             &draft,
             &req.message,
@@ -9550,7 +9570,8 @@ mod route_footer_tests {
             ..Default::default()
         };
         let answered_before = base.interview.answered.clone();
-        // Model rewrote pending order/list without recording a new answered topic.
+        let pending_before = base.interview.pending.clone();
+        // Model rewrote pending order without dropping the prior first topic.
         let patched = merge_patch(
             &base,
             &json!({
@@ -9566,16 +9587,73 @@ mod route_footer_tests {
                 .iter()
                 .any(|b| crate::draft::normalize_topic_key(b) == key)
         });
-        // Simulate chat_run: pending-only rewrite → freeform may still advance pending[0].
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let first_pending_dropped = !patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before);
         assert!(!patch_recorded_answer);
+        assert!(!first_pending_dropped, "reorder keeps prior first topic in pending");
         assert_eq!(patched.interview.pending, vec!["framing".to_string(), "mood".to_string()]);
         let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, true);
         assert!(
             next.interview.answered.iter().any(|t| t == "framing"),
-            "freeform should advance the first pending topic after a pending-only rewrite"
+            "freeform should advance the first pending topic after a pending-only reorder"
         );
         assert!(!next.interview.pending.iter().any(|t| t == "framing"));
         assert!(next.interview.pending.iter().any(|t| t == "mood"));
+    }
+
+    #[test]
+    fn dropped_first_pending_without_answered_does_not_skip_sibling() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, DraftInterview, Flow,
+            GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending_before = base.interview.pending.clone();
+        // Model dropped mood from pending but forgot to record it in answered.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let first_pending_dropped = !patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before);
+        assert!(first_pending_dropped);
+        mark_topic_answered(&mut patched, &first_before);
+        // chat_run would pass advance_pending=false here.
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, false);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(
+            next.interview.pending.iter().any(|t| t == "framing"),
+            "framing must stay pending — freeform must not consume the sibling"
+        );
+        assert!(!next.interview.answered.iter().any(|t| t == "framing"));
     }
 
     #[test]
