@@ -1010,6 +1010,18 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
 /// Apply message heuristics into the draft (prompt / enhance / meta / modality).
 /// Idempotent for deltas: will not append the same message twice.
 pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> GenerateDraft {
+    apply_message_with(draft, message, flow, true)
+}
+
+/// Like [`apply_message`], but `advance_pending` controls whether a short interview
+/// answer pops `pending[0]`. Pass `false` when a Workspace chip or model `draftPatch`
+/// already recorded the answered topic this turn.
+pub fn apply_message_with(
+    draft: &GenerateDraft,
+    message: &str,
+    flow: Flow,
+    advance_pending: bool,
+) -> GenerateDraft {
     let mut out = draft.clone();
     let msg = message.trim();
     if msg.is_empty() {
@@ -1073,11 +1085,12 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 && !is_ready_confirm(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
-                // Short chip / freeform answers advance the first open topic.
-                if !out.interview.pending.is_empty() {
+                // Short freeform answers advance the first open topic — unless the caller
+                // already recorded the answered topic (chip / draftPatch) this turn.
+                if advance_pending && !out.interview.pending.is_empty() {
                     let topic = out.interview.pending[0].clone();
                     mark_topic_answered(&mut out, &topic);
-                } else if !out.has_scene() {
+                } else if out.interview.pending.is_empty() && !out.has_scene() {
                     out.interview.pending = default_pending_topics(msg);
                 }
                 scrub_answered_from_pending(&mut out);

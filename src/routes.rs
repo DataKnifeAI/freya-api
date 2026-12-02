@@ -225,11 +225,16 @@ fn lora_match_confidence(query: &str, card: &Value) -> f64 {
     if keys.iter().any(|k| !k.is_empty() && *k == q) {
         return 1.0;
     }
+    // Card/file starts with the full query — strong near-exact.
+    if keys.iter().any(|k| !k.is_empty() && k.starts_with(&q)) {
+        return 0.94;
+    }
+    // Query only starts with a shorter card stem — weak (not a unique winner alone).
     if keys
         .iter()
-        .any(|k| !k.is_empty() && (k.starts_with(&q) || q.starts_with(k)))
+        .any(|k| !k.is_empty() && k.len() >= 4 && q.starts_with(k))
     {
-        return 0.94;
+        return 0.8;
     }
     if q.len() >= 5 && keys.iter().any(|k| k.contains(&q)) {
         return 0.88;
@@ -279,8 +284,12 @@ fn pick_high_confidence_lora_match<'a>(
         return None;
     }
     let second = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
-    // Exact / near-exact always wins; otherwise require a clear gap.
-    if best_score >= 0.94 || best_score - second >= 0.12 || scored.len() == 1 {
+    // Exact key match wins unless tied with another exact hit.
+    if best_score >= 1.0 {
+        return if second < 1.0 { Some(best) } else { None };
+    }
+    // Near-exact / substring needs a clear gap (or be the only candidate).
+    if scored.len() == 1 || best_score - second >= 0.12 {
         Some(best)
     } else {
         None
@@ -904,6 +913,9 @@ pub struct ChatRequest {
     /// Compact prior-tool memory (installed, pinned, active base). Not shown in the transcript.
     #[serde(default)]
     pub tool_context: Option<String>,
+    /// Workspace chip topic answered this turn (`setting`, `mood`, …). Skips pending[0] heuristic.
+    #[serde(default, alias = "answeredTopic")]
+    pub answered_topic: Option<String>,
     /// When true, skip LLM planning and execute `actions` (Plan confirmation).
     #[serde(default)]
     pub confirm: bool,
@@ -4272,7 +4284,7 @@ fn lookup_hint_redundant(cards: &[Value], pinned: &[LoraIn], active_base: &str) 
 }
 
 /// Vague first turn: name a couple of matches and explain pin. A clear render only notes the Agent tab.
-/// When `auto_pinned` is set, prefer a short pinned notice and leave other matches for override.
+/// `auto_pinned` = already pinned this turn. `proposed_pin` = Plan proposed pin (not pinned yet).
 fn note_subject_lookup(
     reply: &str,
     modality: &str,
@@ -4280,6 +4292,7 @@ fn note_subject_lookup(
     pinned: &[LoraIn],
     active_base: &str,
     auto_pinned: Option<&str>,
+    proposed_pin: Option<&str>,
 ) -> String {
     let names = suggestion_names(cards, 2);
     let reply = reply.trim();
@@ -4302,6 +4315,25 @@ fn note_subject_lookup(
         }
         if reply.to_lowercase().contains("pinned") {
             return reply.to_string();
+        }
+        return format!("{reply}\n\n{notice}");
+    }
+    if let Some(proposed_name) = proposed_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        let others: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !n.eq_ignore_ascii_case(proposed_name))
+            .collect();
+        let notice = if others.is_empty() {
+            format!("Close match: {proposed_name}. Confirm to pin it.")
+        } else {
+            format!(
+                "Close match: {proposed_name} — confirm to pin. Other matches stay on Workspace if you want to override ({}).",
+                others.join(", ")
+            )
+        };
+        if reply.is_empty() {
+            return notice;
         }
         return format!("{reply}\n\n{notice}");
     }
@@ -4858,12 +4890,45 @@ async fn chat_run(
         (parsed.reply, parsed.actions)
     };
 
+    let answered_before_patch = draft.interview.answered.clone();
+    let pending_before_patch = draft.interview.pending.clone();
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
+    let patch_advanced_interview = draft.interview.answered.iter().any(|a| {
+        let key = crate::draft::normalize_topic_key(a);
+        !answered_before_patch
+            .iter()
+            .any(|b| crate::draft::normalize_topic_key(b) == key)
+    }) || draft.interview.pending.len() != pending_before_patch.len()
+        || draft
+            .interview
+            .pending
+            .iter()
+            .zip(pending_before_patch.iter())
+            .any(|(a, b)| {
+                crate::draft::normalize_topic_key(a) != crate::draft::normalize_topic_key(b)
+            });
+    let explicit_topic = req
+        .answered_topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     // Fast-paths already applied once; skip a second pass that would double-append deltas.
+    // When the model draftPatch or a Workspace chip already advanced interview topics,
+    // do not also pop pending[0] (that would skip the next sibling question).
     if !draft_applied {
-        draft = crate::draft::apply_message(&draft, &req.message, flow);
+        let advance_pending = explicit_topic.is_none() && !patch_advanced_interview;
+        draft = crate::draft::apply_message_with(
+            &draft,
+            &req.message,
+            flow,
+            advance_pending,
+        );
+    }
+    if let Some(topic) = explicit_topic.as_deref() {
+        crate::draft::mark_topic_answered(&mut draft, topic);
     }
     // Model churn often re-lists answered topics in draftPatch.pending — drop them.
     crate::draft::scrub_answered_from_pending(&mut draft);
@@ -5159,6 +5224,7 @@ async fn chat_run(
         subject_query(&req.message)
     };
     let mut auto_pinned_name: Option<String> = None;
+    let mut proposed_pin_name: Option<String> = None;
     if !req.confirm {
         if let Some(card) =
             pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
@@ -5177,7 +5243,8 @@ async fn chat_run(
                     "status": "proposed",
                     "args": args,
                 }));
-                auto_pinned_name = name;
+                // Not pinned until confirm — do not claim "Pinned …".
+                proposed_pin_name = name;
             } else {
                 let pin = PlannedAction {
                     action_type: "pin_lora".into(),
@@ -5202,7 +5269,7 @@ async fn chat_run(
     } else {
         String::new()
     };
-    let reply = if initial_turn || auto_pinned_name.is_some() {
+    let reply = if initial_turn || auto_pinned_name.is_some() || proposed_pin_name.is_some() {
         note_subject_lookup(
             &reply,
             route.modality.as_str(),
@@ -5210,6 +5277,7 @@ async fn chat_run(
             &env.loras,
             &base_name,
             auto_pinned_name.as_deref(),
+            proposed_pin_name.as_deref(),
         )
     } else {
         reply
@@ -9348,7 +9416,8 @@ mod route_footer_tests {
             json!({ "name": "Foster LoRA", "path": "loras/foster.safetensors", "installed": true }),
             json!({ "name": "Other Foster", "installed": false }),
         ];
-        let note = note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "", None);
+        let note =
+            note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "", None, None);
         let lower = note.to_lowercase();
         assert!(lower.contains("foster lora"));
         assert!(lower.contains("pin"));
@@ -9366,6 +9435,7 @@ mod route_footer_tests {
             &cards,
             &[],
             "",
+            None,
             None,
         );
         assert!(note.contains("Agent tab"));
@@ -9399,6 +9469,7 @@ mod route_footer_tests {
             &pinned,
             "waiNSFWIllustrious_v100",
             None,
+            None,
         );
         assert!(!note.to_lowercase().contains("agent tab"));
     }
@@ -9426,6 +9497,19 @@ mod route_footer_tests {
     }
 
     #[test]
+    fn prefix_only_matches_do_not_auto_pin_without_gap() {
+        let cards = vec![
+            json!({ "name": "example", "modelType": "LORA" }),
+            json!({ "name": "example-alt", "modelType": "LORA" }),
+        ];
+        // Query is longer than both stems; both are weak prefix-of-query hits with no gap.
+        assert!(
+            pick_high_confidence_lora_match(&cards, "example-subject-portrait", &[]).is_none()
+        );
+        assert!(lora_match_confidence("example-subject-portrait", &cards[0]) < 0.94);
+    }
+
+    #[test]
     fn auto_pin_notice_keeps_alternatives() {
         let cards = vec![
             json!({ "name": "example-subject", "modelType": "LORA" }),
@@ -9438,10 +9522,64 @@ mod route_footer_tests {
             &[],
             "",
             Some("example-subject"),
+            None,
         );
         let lower = note.to_lowercase();
         assert!(lower.contains("pinned example-subject"));
         assert!(lower.contains("override"));
         assert!(lower.contains("example-subject-alt"));
+    }
+
+    #[test]
+    fn plan_proposed_pin_notice_does_not_claim_pinned() {
+        let cards = vec![
+            json!({ "name": "example-subject", "modelType": "LORA" }),
+            json!({ "name": "example-subject-alt", "modelType": "LORA" }),
+        ];
+        let note = note_subject_lookup(
+            "Happy to help.",
+            "chat",
+            &cards,
+            &[],
+            "",
+            None,
+            Some("example-subject"),
+        );
+        let lower = note.to_lowercase();
+        assert!(lower.contains("confirm to pin"));
+        assert!(!lower.contains("pinned example-subject"));
+        assert!(lower.contains("example-subject-alt"));
+    }
+
+    #[test]
+    fn merge_then_apply_does_not_skip_next_pending_topic() {
+        use crate::draft::{apply_message_with, merge_patch, Flow, GenerateDraft, DraftInterview};
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Model already recorded mood answered and left framing pending.
+        let patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, false);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(
+            next.interview.pending.iter().any(|t| t == "framing"),
+            "framing must remain pending when patch already advanced mood"
+        );
+        assert!(!next.interview.answered.iter().any(|t| t == "framing"));
     }
 }
