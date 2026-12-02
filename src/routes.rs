@@ -4942,20 +4942,28 @@ async fn chat_run(
                     crate::draft::mark_topic_answered(&mut draft, &key);
                 }
                 Some(_) => {
-                    // Chip answered a sibling; put the unrelated dropped topic back
-                    // and clear it from answered so scrub_answered_from_pending cannot
-                    // remove it again if the model also recorded that topic.
-                    if !draft
-                        .interview
-                        .pending
-                        .iter()
-                        .any(|p| crate::draft::normalize_topic_key(p) == key)
-                    {
-                        draft.interview.pending.insert(0, key.clone());
-                    }
-                    draft.interview.answered.retain(|t| {
-                        crate::draft::normalize_topic_key(t) != key
+                    // Chip answered a sibling. Only reopen the dropped first topic when
+                    // it was not already answered before this turn — otherwise we would
+                    // undo a completed interview topic. If the model newly (wrongly)
+                    // added it to answered this turn, clear that and restore pending.
+                    let already_answered = answered_before_patch.iter().any(|t| {
+                        crate::draft::normalize_topic_key(t) == key
                     });
+                    if already_answered {
+                        // Keep it completed; do not put it back on pending.
+                    } else {
+                        if !draft
+                            .interview
+                            .pending
+                            .iter()
+                            .any(|p| crate::draft::normalize_topic_key(p) == key)
+                        {
+                            draft.interview.pending.insert(0, key.clone());
+                        }
+                        draft.interview.answered.retain(|t| {
+                            crate::draft::normalize_topic_key(t) != key
+                        });
+                    }
                 }
             }
         }
@@ -9742,6 +9750,65 @@ mod route_footer_tests {
         assert!(
             next.interview.pending.iter().any(|t| t == "mood"),
             "mood must remain open after restore + scrub"
+        );
+    }
+
+    #[test]
+    fn chip_restore_does_not_reopen_prior_answered_topic() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, scrub_answered_from_pending,
+            DraftInterview, Flow, GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors, calm mood".into(),
+            interview: DraftInterview {
+                // Stale: mood still listed pending even though already answered.
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let answered_before = base.interview.answered.clone();
+        let pending_before = base.interview.pending.clone();
+        // Chip answered framing; model dropped mood from pending.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let answered_topic = "framing".to_string();
+        let already_answered = answered_before
+            .iter()
+            .any(|t| crate::draft::normalize_topic_key(t) == first_before);
+        assert!(already_answered);
+        assert!(!patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before));
+        // chat_run must NOT restore mood to pending or remove it from answered.
+        mark_topic_answered(&mut patched, &answered_topic);
+        scrub_answered_from_pending(&mut patched);
+        let mut next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        scrub_answered_from_pending(&mut next);
+        assert!(next.interview.answered.iter().any(|t| t == "framing"));
+        assert!(
+            next.interview.answered.iter().any(|t| t == "mood"),
+            "prior answered mood must stay answered"
+        );
+        assert!(
+            !next.interview.pending.iter().any(|t| t == "mood"),
+            "prior answered mood must not be reopened on pending"
         );
     }
 
