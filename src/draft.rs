@@ -409,9 +409,11 @@ fn topic_question_chip(topic: &str) -> Option<Value> {
         "size" | "format" | "aspect" => (
             "What size or format should we use?",
             &[
-                ("square", "Square"),
-                ("portrait", "Portrait"),
-                ("landscape", "Landscape"),
+                // value sent on click is WxH so draft.meta.size / generate args stick.
+                ("phone", "Phone 9:16 (768×1344)"),
+                ("portrait", "Portrait (832×1216)"),
+                ("square", "Square (1024×1024)"),
+                ("landscape", "Landscape (1216×832)"),
             ],
         ),
         "subject" | "who" | "character" => (
@@ -427,13 +429,20 @@ fn topic_question_chip(topic: &str) -> Option<Value> {
             &[("a", "Option A"), ("b", "Option B"), ("c", "Option C")],
         ),
     };
+    let size_topic = matches!(key.as_str(), "size" | "format" | "aspect");
     let choices_json: Vec<Value> = choices
         .iter()
         .map(|(id, label)| {
+            // Size chips send concrete WxH so generate meta sticks (label stays human).
+            let value = if size_topic {
+                genmeta::size_alias(id).unwrap_or(*label)
+            } else {
+                *label
+            };
             json!({
                 "id": id,
                 "label": label,
-                "value": label,
+                "value": value,
             })
         })
         .collect();
@@ -1211,6 +1220,22 @@ fn default_pending_topics(message: &str) -> Vec<String> {
         pending.push("setting".into());
         pending.push("mood".into());
     }
+    // Size / aspect asks should surface a size chip instead of being ignored.
+    if lower.contains("phone")
+        || lower.contains("iphone")
+        || lower.contains("9:16")
+        || lower.contains("16:9")
+        || lower.contains("aspect")
+        || lower.contains("wallpaper")
+        || (lower.contains("size")
+            && (lower.contains("portrait")
+                || lower.contains("landscape")
+                || lower.contains("square")
+                || lower.contains("format")
+                || lower.contains("resolution")))
+    {
+        pending.push("size".into());
+    }
     pending
 }
 
@@ -1246,7 +1271,9 @@ fn apply_gen_patch(meta: &mut DraftMeta, patch: &GenPatch) {
         meta.quantity = Some(n);
     }
     if let Some(s) = &patch.size {
-        meta.size = Some(s.clone());
+        if let Some(sz) = genmeta::clean_size(s) {
+            meta.size = Some(sz);
+        }
     }
     if let Some(s) = &patch.negative_prompt {
         meta.negative_prompt = Some(s.clone());
@@ -1736,6 +1763,25 @@ mod tests {
         assert!(qs[0]["allowCustom"].as_bool().unwrap());
         assert!(resolve_interview_questions(None, &d, Flow::Generate, false).is_empty());
         assert!(resolve_interview_questions(None, &d, Flow::Interview, true).is_empty());
+    }
+
+    #[test]
+    fn size_interview_chips_send_wh_values() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            interview: DraftInterview {
+                pending: vec!["size".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let qs = fallback_interview_questions(&d, Flow::Interview);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0]["topic"], "size");
+        let phone = &qs[0]["choices"][0];
+        assert_eq!(phone["id"], "phone");
+        assert_eq!(phone["value"], "768x1344");
+        assert!(phone["label"].as_str().unwrap().contains("Phone"));
     }
 
     #[test]

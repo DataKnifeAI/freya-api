@@ -881,11 +881,32 @@ fn is_chat_image_model(model: &str) -> bool {
 }
 
 fn size_to_aspect(size: &str) -> Option<&'static str> {
-    match size {
+    let s = size.trim().to_ascii_lowercase();
+    match s.as_str() {
         "1024x1024" | "1:1" => Some("1:1"),
-        "1024x576" | "16:9" => Some("16:9"),
-        "576x1024" | "9:16" => Some("9:16"),
-        _ => None,
+        "1024x576" | "1344x768" | "1216x832" | "16:9" => Some("16:9"),
+        "576x1024" | "768x1344" | "832x1216" | "768x1280" | "720x1280" | "1080x1920" | "9:16" => {
+            Some("9:16")
+        }
+        _ => {
+            // Infer from width/height when the exact preset is unknown.
+            let Some((a, b)) = s.split_once('x') else {
+                return None;
+            };
+            let (Ok(w), Ok(h)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                return None;
+            };
+            if w == 0 || h == 0 {
+                return None;
+            }
+            if w == h {
+                Some("1:1")
+            } else if h > w {
+                Some("9:16")
+            } else {
+                Some("16:9")
+            }
+        }
     }
 }
 
