@@ -212,6 +212,110 @@ fn query_hits_label(query: &str, label: &str) -> bool {
     (q.len() >= 4 && n.contains(&q)) || (n.len() >= 4 && q.contains(&n))
 }
 
+/// 0.0–1.0 name/path closeness of a lookup card to the subject query.
+fn lora_match_confidence(query: &str, card: &Value) -> f64 {
+    let q = asset_label_key(query);
+    if q.len() < 3 {
+        return 0.0;
+    }
+    let name = asset_label_key(&card_label(card));
+    let path = asset_label_key(card.get("path").and_then(|p| p.as_str()).unwrap_or(""));
+    let file = asset_label_key(card.get("fileName").and_then(|p| p.as_str()).unwrap_or(""));
+    let keys = [name.as_str(), path.as_str(), file.as_str()];
+    if keys.iter().any(|k| !k.is_empty() && *k == q) {
+        return 1.0;
+    }
+    if keys
+        .iter()
+        .any(|k| !k.is_empty() && (k.starts_with(&q) || q.starts_with(k)))
+    {
+        return 0.94;
+    }
+    if q.len() >= 5 && keys.iter().any(|k| k.contains(&q)) {
+        return 0.88;
+    }
+    if query_hits_label(query, &card_label(card)) || query_hits_label(query, path.as_str()) {
+        return 0.72;
+    }
+    0.0
+}
+
+fn is_pinnable_lora_lookup_card(card: &Value) -> bool {
+    let mt = card
+        .get("modelType")
+        .or_else(|| card.get("kind"))
+        .or_else(|| card.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if mt.is_empty() {
+        // Untyped search hits from LoRA fan-out are still pinnable.
+        return true;
+    }
+    matches!(
+        mt.to_ascii_lowercase().as_str(),
+        "lora" | "locon" | "dora" | "lycoris" | "textualinversion" | "embedding"
+    )
+}
+
+/// High-confidence subject match for auto-pin. Requires a clear winner vs the next hit.
+fn pick_high_confidence_lora_match<'a>(
+    cards: &'a [Value],
+    query: &str,
+    pinned: &[LoraIn],
+) -> Option<&'a Value> {
+    let mut scored: Vec<(&Value, f64)> = cards
+        .iter()
+        .filter(|c| is_pinnable_lora_lookup_card(c))
+        .map(|c| (c, lora_match_confidence(query, c)))
+        .filter(|(_, score)| *score >= 0.88)
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (best, best_score) = scored[0];
+    if pinned_lora_matches_card(best, pinned) {
+        return None;
+    }
+    let second = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
+    // Exact / near-exact always wins; otherwise require a clear gap.
+    if best_score >= 0.94 || best_score - second >= 0.12 || scored.len() == 1 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+fn pin_args_from_lookup_card(card: &Value) -> Value {
+    let mut args = json!({});
+    if let Some(obj) = args.as_object_mut() {
+        for key in [
+            "name",
+            "path",
+            "modelType",
+            "kind",
+            "downloadUrl",
+            "triggerWord",
+            "baseModel",
+            "versionId",
+            "modelId",
+            "id",
+            "scale",
+        ] {
+            if let Some(v) = card.get(key) {
+                if !json_field_missing(Some(v)) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if json_field_missing(obj.get("modelType")) && json_field_missing(obj.get("kind")) {
+            obj.insert("modelType".into(), json!("LORA"));
+        }
+    }
+    args
+}
+
 fn merge_installed_lookup(local: &Value, search: Option<&Value>) -> Value {
     let mut out = local.clone();
     let Some(obj) = out.as_object_mut() else {
@@ -4168,15 +4272,39 @@ fn lookup_hint_redundant(cards: &[Value], pinned: &[LoraIn], active_base: &str) 
 }
 
 /// Vague first turn: name a couple of matches and explain pin. A clear render only notes the Agent tab.
+/// When `auto_pinned` is set, prefer a short pinned notice and leave other matches for override.
 fn note_subject_lookup(
     reply: &str,
     modality: &str,
     cards: &[Value],
     pinned: &[LoraIn],
     active_base: &str,
+    auto_pinned: Option<&str>,
 ) -> String {
     let names = suggestion_names(cards, 2);
     let reply = reply.trim();
+    if let Some(pinned_name) = auto_pinned.map(str::trim).filter(|s| !s.is_empty()) {
+        let others: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !n.eq_ignore_ascii_case(pinned_name))
+            .collect();
+        let notice = if others.is_empty() {
+            format!("Pinned {pinned_name} (close match).")
+        } else {
+            format!(
+                "Pinned {pinned_name} (close match). Other matches stay on Workspace if you want to override ({}).",
+                others.join(", ")
+            )
+        };
+        if reply.is_empty() {
+            return notice;
+        }
+        if reply.to_lowercase().contains("pinned") {
+            return reply.to_string();
+        }
+        return format!("{reply}\n\n{notice}");
+    }
     if modality == "chat" {
         if reply.to_lowercase().contains("pin")
             && reply.to_lowercase().contains("base")
@@ -4737,6 +4865,8 @@ async fn chat_run(
     if !draft_applied {
         draft = crate::draft::apply_message(&draft, &req.message, flow);
     }
+    // Model churn often re-lists answered topics in draftPatch.pending — drop them.
+    crate::draft::scrub_answered_from_pending(&mut draft);
 
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
     // bare_ack_after_image was computed from the incoming session draft (pre-apply).
@@ -5021,6 +5151,47 @@ async fn chat_run(
     // Search payload is already installed-first. Do not prepend the full library.
     let loras = collect_chat_lookup_cards(&action_results);
 
+    // Close high-confidence LoRA match → auto-pin (Auto/YOLO) or propose (Plan).
+    // Other lookup cards stay in `loras` for Workspace override.
+    let pin_query = if !civitai_query.is_empty() {
+        civitai_query.clone()
+    } else {
+        subject_query(&req.message)
+    };
+    let mut auto_pinned_name: Option<String> = None;
+    if !req.confirm {
+        if let Some(card) =
+            pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
+        {
+            let args = pin_args_from_lookup_card(&card);
+            let name = card
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if mode == "plan" {
+                pending_confirmation = true;
+                action_results.push(json!({
+                    "type": "pin_lora",
+                    "status": "proposed",
+                    "args": args,
+                }));
+                auto_pinned_name = name;
+            } else {
+                let pin = PlannedAction {
+                    action_type: "pin_lora".into(),
+                    args,
+                };
+                let ar = env.exec(&state, &pin).await;
+                if ar.get("status").and_then(|s| s.as_str()) == Some("executed") {
+                    auto_pinned_name = name;
+                }
+                action_results.push(ar);
+            }
+        }
+    }
+
     // Tool results arrive after the LLM reply — fold worker summaries into reply.
     let reply = enrich_reply_with_worker_results(&reply, &action_results);
     let reply = scrub_tool_noise(&reply);
@@ -5031,13 +5202,14 @@ async fn chat_run(
     } else {
         String::new()
     };
-    let reply = if initial_turn {
+    let reply = if initial_turn || auto_pinned_name.is_some() {
         note_subject_lookup(
             &reply,
             route.modality.as_str(),
             &loras,
             &env.loras,
             &base_name,
+            auto_pinned_name.as_deref(),
         )
     } else {
         reply
@@ -9176,7 +9348,7 @@ mod route_footer_tests {
             json!({ "name": "Foster LoRA", "path": "loras/foster.safetensors", "installed": true }),
             json!({ "name": "Other Foster", "installed": false }),
         ];
-        let note = note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "");
+        let note = note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "", None);
         let lower = note.to_lowercase();
         assert!(lower.contains("foster lora"));
         assert!(lower.contains("pin"));
@@ -9194,6 +9366,7 @@ mod route_footer_tests {
             &cards,
             &[],
             "",
+            None,
         );
         assert!(note.contains("Agent tab"));
         assert!(note.contains("Neon Diner"));
@@ -9225,7 +9398,50 @@ mod route_footer_tests {
             &cards,
             &pinned,
             "waiNSFWIllustrious_v100",
+            None,
         );
         assert!(!note.to_lowercase().contains("agent tab"));
+    }
+
+    #[test]
+    fn high_confidence_lora_match_picks_clear_winner() {
+        let cards = vec![
+            json!({
+                "name": "example-subject",
+                "modelType": "LORA",
+                "path": "loras/example-subject.safetensors"
+            }),
+            json!({
+                "name": "example-subject-style-pack",
+                "modelType": "LORA",
+                "path": "loras/example-subject-style-pack.safetensors"
+            }),
+        ];
+        let winner = pick_high_confidence_lora_match(&cards, "example-subject", &[]);
+        assert_eq!(
+            winner.and_then(|c| c.get("name")).and_then(|n| n.as_str()),
+            Some("example-subject")
+        );
+        assert!(lora_match_confidence("example-subject", &cards[0]) >= 0.94);
+    }
+
+    #[test]
+    fn auto_pin_notice_keeps_alternatives() {
+        let cards = vec![
+            json!({ "name": "example-subject", "modelType": "LORA" }),
+            json!({ "name": "example-subject-alt", "modelType": "LORA" }),
+        ];
+        let note = note_subject_lookup(
+            "Happy to help.",
+            "chat",
+            &cards,
+            &[],
+            "",
+            Some("example-subject"),
+        );
+        let lower = note.to_lowercase();
+        assert!(lower.contains("pinned example-subject"));
+        assert!(lower.contains("override"));
+        assert!(lower.contains("example-subject-alt"));
     }
 }
