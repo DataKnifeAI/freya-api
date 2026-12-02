@@ -212,6 +212,124 @@ fn query_hits_label(query: &str, label: &str) -> bool {
     (q.len() >= 4 && n.contains(&q)) || (n.len() >= 4 && q.contains(&n))
 }
 
+/// 0.0–1.0 name/path closeness of a lookup card to the subject query.
+fn lora_match_confidence(query: &str, card: &Value) -> f64 {
+    let q = asset_label_key(query);
+    if q.len() < 3 {
+        return 0.0;
+    }
+    let name = asset_label_key(&card_label(card));
+    let path = asset_label_key(card.get("path").and_then(|p| p.as_str()).unwrap_or(""));
+    let file = asset_label_key(card.get("fileName").and_then(|p| p.as_str()).unwrap_or(""));
+    let keys = [name.as_str(), path.as_str(), file.as_str()];
+    if keys.iter().any(|k| !k.is_empty() && *k == q) {
+        return 1.0;
+    }
+    // Card/file starts with the full query — strong near-exact.
+    if keys.iter().any(|k| !k.is_empty() && k.starts_with(&q)) {
+        return 0.94;
+    }
+    // Query only starts with a shorter card stem — weak (not a unique winner alone).
+    if keys
+        .iter()
+        .any(|k| !k.is_empty() && k.len() >= 4 && q.starts_with(k))
+    {
+        return 0.8;
+    }
+    if q.len() >= 5 && keys.iter().any(|k| k.contains(&q)) {
+        return 0.88;
+    }
+    if query_hits_label(query, &card_label(card)) || query_hits_label(query, path.as_str()) {
+        return 0.72;
+    }
+    0.0
+}
+
+fn is_pinnable_lora_lookup_card(card: &Value) -> bool {
+    let mt = card
+        .get("modelType")
+        .or_else(|| card.get("kind"))
+        .or_else(|| card.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if mt.is_empty() {
+        // Untyped search hits from LoRA fan-out are still pinnable.
+        return true;
+    }
+    matches!(
+        mt.to_ascii_lowercase().as_str(),
+        "lora" | "locon" | "dora" | "lycoris" | "textualinversion" | "embedding"
+    )
+}
+
+/// High-confidence subject match for auto-pin. Requires a clear winner vs the next hit.
+fn pick_high_confidence_lora_match<'a>(
+    cards: &'a [Value],
+    query: &str,
+    pinned: &[LoraIn],
+) -> Option<&'a Value> {
+    let mut scored: Vec<(&Value, f64)> = cards
+        .iter()
+        .filter(|c| is_pinnable_lora_lookup_card(c))
+        .map(|c| (c, lora_match_confidence(query, c)))
+        .filter(|(_, score)| *score >= 0.88)
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (best, best_score) = scored[0];
+    if pinned_lora_matches_card(best, pinned) {
+        return None;
+    }
+    let second = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
+    // Exact key match wins unless tied with another exact hit.
+    if best_score >= 1.0 {
+        return if second < 1.0 { Some(best) } else { None };
+    }
+    // Near-exact (name/path starts with query, 0.94) beats weaker substring (0.88)
+    // when it is strictly best. Tied near-exact hits do not auto-pin.
+    if best_score >= 0.94 {
+        return if best_score > second { Some(best) } else { None };
+    }
+    // Weaker high-confidence (substring-only) only when it is the sole candidate.
+    if scored.len() == 1 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+fn pin_args_from_lookup_card(card: &Value) -> Value {
+    let mut args = json!({});
+    if let Some(obj) = args.as_object_mut() {
+        for key in [
+            "name",
+            "path",
+            "modelType",
+            "kind",
+            "downloadUrl",
+            "triggerWord",
+            "baseModel",
+            "versionId",
+            "modelId",
+            "id",
+            "scale",
+        ] {
+            if let Some(v) = card.get(key) {
+                if !json_field_missing(Some(v)) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if json_field_missing(obj.get("modelType")) && json_field_missing(obj.get("kind")) {
+            obj.insert("modelType".into(), json!("LORA"));
+        }
+    }
+    args
+}
+
 fn merge_installed_lookup(local: &Value, search: Option<&Value>) -> Value {
     let mut out = local.clone();
     let Some(obj) = out.as_object_mut() else {
@@ -800,6 +918,9 @@ pub struct ChatRequest {
     /// Compact prior-tool memory (installed, pinned, active base). Not shown in the transcript.
     #[serde(default)]
     pub tool_context: Option<String>,
+    /// Workspace chip topic answered this turn (`setting`, `mood`, …). Skips pending[0] heuristic.
+    #[serde(default, alias = "answeredTopic")]
+    pub answered_topic: Option<String>,
     /// When true, skip LLM planning and execute `actions` (Plan confirmation).
     #[serde(default)]
     pub confirm: bool,
@@ -4168,15 +4289,59 @@ fn lookup_hint_redundant(cards: &[Value], pinned: &[LoraIn], active_base: &str) 
 }
 
 /// Vague first turn: name a couple of matches and explain pin. A clear render only notes the Agent tab.
+/// `auto_pinned` = already pinned this turn. `proposed_pin` = Plan proposed pin (not pinned yet).
 fn note_subject_lookup(
     reply: &str,
     modality: &str,
     cards: &[Value],
     pinned: &[LoraIn],
     active_base: &str,
+    auto_pinned: Option<&str>,
+    proposed_pin: Option<&str>,
 ) -> String {
     let names = suggestion_names(cards, 2);
     let reply = reply.trim();
+    if let Some(pinned_name) = auto_pinned.map(str::trim).filter(|s| !s.is_empty()) {
+        let others: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !n.eq_ignore_ascii_case(pinned_name))
+            .collect();
+        let notice = if others.is_empty() {
+            format!("Pinned {pinned_name} (close match).")
+        } else {
+            format!(
+                "Pinned {pinned_name} (close match). Other matches stay on Workspace if you want to override ({}).",
+                others.join(", ")
+            )
+        };
+        if reply.is_empty() {
+            return notice;
+        }
+        if reply.to_lowercase().contains("pinned") {
+            return reply.to_string();
+        }
+        return format!("{reply}\n\n{notice}");
+    }
+    if let Some(proposed_name) = proposed_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        let others: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !n.eq_ignore_ascii_case(proposed_name))
+            .collect();
+        let notice = if others.is_empty() {
+            format!("Close match: {proposed_name}. Confirm to pin it.")
+        } else {
+            format!(
+                "Close match: {proposed_name} — confirm to pin. Other matches stay on Workspace if you want to override ({}).",
+                others.join(", ")
+            )
+        };
+        if reply.is_empty() {
+            return notice;
+        }
+        return format!("{reply}\n\n{notice}");
+    }
     if modality == "chat" {
         if reply.to_lowercase().contains("pin")
             && reply.to_lowercase().contains("base")
@@ -4730,13 +4895,97 @@ async fn chat_run(
         (parsed.reply, parsed.actions)
     };
 
+    let answered_before_patch = draft.interview.answered.clone();
+    let pending_before_patch = draft.interview.pending.clone();
+    let explicit_topic = req
+        .answered_topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::draft::normalize_topic_key(s))
+        .filter(|s| !s.is_empty());
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
-    // Fast-paths already applied once; skip a second pass that would double-append deltas.
-    if !draft_applied {
-        draft = crate::draft::apply_message(&draft, &req.message, flow);
+    // Newly recorded answered topic → patch already handled this turn's answer.
+    let patch_recorded_answer = draft.interview.answered.iter().any(|a| {
+        let key = crate::draft::normalize_topic_key(a);
+        !answered_before_patch
+            .iter()
+            .any(|b| crate::draft::normalize_topic_key(b) == key)
+    });
+    // Model sometimes drops the current pending topic without adding it to answered.
+    // Freeform-only: promote that dropped first topic so we do not mark the next sibling.
+    // When a Workspace chip sends answeredTopic, never promote a *different* dropped
+    // first topic (that would complete the wrong question); restore it to pending instead.
+    // Pending-only reorders that keep the prior first topic do not count.
+    let first_before = pending_before_patch
+        .first()
+        .map(|t| crate::draft::normalize_topic_key(t))
+        .filter(|t| !t.is_empty());
+    let first_pending_dropped = first_before.as_ref().is_some_and(|key| {
+        !draft
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == *key)
+    });
+    let mut freeform_pending_drop = false;
+    if first_pending_dropped {
+        if let Some(key) = first_before.clone() {
+            match explicit_topic.as_deref() {
+                None => {
+                    crate::draft::mark_topic_answered(&mut draft, &key);
+                    freeform_pending_drop = true;
+                }
+                Some(answered) if answered == key => {
+                    crate::draft::mark_topic_answered(&mut draft, &key);
+                }
+                Some(_) => {
+                    // Chip answered a sibling. Only reopen the dropped first topic when
+                    // it was not already answered before this turn — otherwise we would
+                    // undo a completed interview topic. If the model newly (wrongly)
+                    // added it to answered this turn, clear that and restore pending.
+                    let already_answered = answered_before_patch.iter().any(|t| {
+                        crate::draft::normalize_topic_key(t) == key
+                    });
+                    if already_answered {
+                        // Keep it completed; do not put it back on pending.
+                    } else {
+                        if !draft
+                            .interview
+                            .pending
+                            .iter()
+                            .any(|p| crate::draft::normalize_topic_key(p) == key)
+                        {
+                            draft.interview.pending.insert(0, key.clone());
+                        }
+                        draft.interview.answered.retain(|t| {
+                            crate::draft::normalize_topic_key(t) != key
+                        });
+                    }
+                }
+            }
+        }
     }
+    let patch_handled_answer = patch_recorded_answer || freeform_pending_drop;
+    // Fast-paths already applied once; skip a second pass that would double-append deltas.
+    // When draftPatch handled the freeform answer or a Workspace chip sent answeredTopic,
+    // do not also pop the new pending[0].
+    if !draft_applied {
+        let advance_pending = explicit_topic.is_none() && !patch_handled_answer;
+        draft = crate::draft::apply_message_with(
+            &draft,
+            &req.message,
+            flow,
+            advance_pending,
+        );
+    }
+    if let Some(topic) = explicit_topic.as_deref() {
+        crate::draft::mark_topic_answered(&mut draft, topic);
+    }
+    // Model churn often re-lists answered topics in draftPatch.pending — drop them.
+    crate::draft::scrub_answered_from_pending(&mut draft);
 
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
     // bare_ack_after_image was computed from the incoming session draft (pre-apply).
@@ -5021,6 +5270,49 @@ async fn chat_run(
     // Search payload is already installed-first. Do not prepend the full library.
     let loras = collect_chat_lookup_cards(&action_results);
 
+    // Close high-confidence LoRA match → auto-pin (Auto/YOLO) or propose (Plan).
+    // Other lookup cards stay in `loras` for Workspace override.
+    let pin_query = if !civitai_query.is_empty() {
+        civitai_query.clone()
+    } else {
+        subject_query(&req.message)
+    };
+    let mut auto_pinned_name: Option<String> = None;
+    let mut proposed_pin_name: Option<String> = None;
+    if !req.confirm {
+        if let Some(card) =
+            pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
+        {
+            let args = pin_args_from_lookup_card(&card);
+            let name = card
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if mode == "plan" {
+                pending_confirmation = true;
+                action_results.push(json!({
+                    "type": "pin_lora",
+                    "status": "proposed",
+                    "args": args,
+                }));
+                // Not pinned until confirm — do not claim "Pinned …".
+                proposed_pin_name = name;
+            } else {
+                let pin = PlannedAction {
+                    action_type: "pin_lora".into(),
+                    args,
+                };
+                let ar = env.exec(&state, &pin).await;
+                if ar.get("status").and_then(|s| s.as_str()) == Some("executed") {
+                    auto_pinned_name = name;
+                }
+                action_results.push(ar);
+            }
+        }
+    }
+
     // Tool results arrive after the LLM reply — fold worker summaries into reply.
     let reply = enrich_reply_with_worker_results(&reply, &action_results);
     let reply = scrub_tool_noise(&reply);
@@ -5031,13 +5323,15 @@ async fn chat_run(
     } else {
         String::new()
     };
-    let reply = if initial_turn {
+    let reply = if initial_turn || auto_pinned_name.is_some() || proposed_pin_name.is_some() {
         note_subject_lookup(
             &reply,
             route.modality.as_str(),
             &loras,
             &env.loras,
             &base_name,
+            auto_pinned_name.as_deref(),
+            proposed_pin_name.as_deref(),
         )
     } else {
         reply
@@ -9176,7 +9470,8 @@ mod route_footer_tests {
             json!({ "name": "Foster LoRA", "path": "loras/foster.safetensors", "installed": true }),
             json!({ "name": "Other Foster", "installed": false }),
         ];
-        let note = note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "");
+        let note =
+            note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "", None, None);
         let lower = note.to_lowercase();
         assert!(lower.contains("foster lora"));
         assert!(lower.contains("pin"));
@@ -9194,6 +9489,8 @@ mod route_footer_tests {
             &cards,
             &[],
             "",
+            None,
+            None,
         );
         assert!(note.contains("Agent tab"));
         assert!(note.contains("Neon Diner"));
@@ -9225,7 +9522,367 @@ mod route_footer_tests {
             &cards,
             &pinned,
             "waiNSFWIllustrious_v100",
+            None,
+            None,
         );
         assert!(!note.to_lowercase().contains("agent tab"));
+    }
+
+    #[test]
+    fn high_confidence_lora_match_picks_clear_winner() {
+        let cards = vec![
+            json!({
+                "name": "example-subject",
+                "modelType": "LORA",
+                "path": "loras/example-subject.safetensors"
+            }),
+            json!({
+                "name": "example-subject-style-pack",
+                "modelType": "LORA",
+                "path": "loras/example-subject-style-pack.safetensors"
+            }),
+        ];
+        let winner = pick_high_confidence_lora_match(&cards, "example-subject", &[]);
+        assert_eq!(
+            winner.and_then(|c| c.get("name")).and_then(|n| n.as_str()),
+            Some("example-subject")
+        );
+        assert!(lora_match_confidence("example-subject", &cards[0]) >= 0.94);
+    }
+
+    #[test]
+    fn prefix_only_matches_do_not_auto_pin_without_gap() {
+        let cards = vec![
+            json!({ "name": "example", "modelType": "LORA" }),
+            json!({ "name": "example-alt", "modelType": "LORA" }),
+        ];
+        // Query is longer than both stems; both are weak prefix-of-query hits with no gap.
+        assert!(
+            pick_high_confidence_lora_match(&cards, "example-subject-portrait", &[]).is_none()
+        );
+        assert!(lora_match_confidence("example-subject-portrait", &cards[0]) < 0.94);
+    }
+
+    #[test]
+    fn near_exact_beats_substring_alternative() {
+        let cards = vec![
+            json!({
+                "name": "example-subject",
+                "modelType": "LORA",
+                "path": "loras/example-subject.safetensors"
+            }),
+            json!({
+                "name": "cool-example-subject-style",
+                "modelType": "LORA",
+                "path": "loras/cool-example-subject-style.safetensors"
+            }),
+        ];
+        // First card is near-exact (starts with query → 0.94 if not exact… or 1.0 if exact name).
+        // Use a query that is a prefix of the first name but only a substring of the second.
+        let winner = pick_high_confidence_lora_match(&cards, "example-subj", &[]);
+        assert_eq!(
+            winner.and_then(|c| c.get("name")).and_then(|n| n.as_str()),
+            Some("example-subject")
+        );
+        assert!(lora_match_confidence("example-subj", &cards[0]) >= 0.94);
+        assert!(
+            lora_match_confidence("example-subj", &cards[0])
+                > lora_match_confidence("example-subj", &cards[1])
+        );
+    }
+
+    #[test]
+    fn pending_rewrite_alone_still_advances_freeform_answer() {
+        use crate::draft::{apply_message_with, merge_patch, DraftInterview, Flow, GenerateDraft};
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let answered_before = base.interview.answered.clone();
+        let pending_before = base.interview.pending.clone();
+        // Model rewrote pending order without dropping the prior first topic.
+        let patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject"],
+                    "pending": ["framing", "mood"]
+                }
+            }),
+        );
+        let patch_recorded_answer = patched.interview.answered.iter().any(|a| {
+            let key = crate::draft::normalize_topic_key(a);
+            !answered_before
+                .iter()
+                .any(|b| crate::draft::normalize_topic_key(b) == key)
+        });
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let first_pending_dropped = !patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before);
+        assert!(!patch_recorded_answer);
+        assert!(!first_pending_dropped, "reorder keeps prior first topic in pending");
+        assert_eq!(patched.interview.pending, vec!["framing".to_string(), "mood".to_string()]);
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, true);
+        assert!(
+            next.interview.answered.iter().any(|t| t == "framing"),
+            "freeform should advance the first pending topic after a pending-only reorder"
+        );
+        assert!(!next.interview.pending.iter().any(|t| t == "framing"));
+        assert!(next.interview.pending.iter().any(|t| t == "mood"));
+    }
+
+    #[test]
+    fn dropped_first_pending_without_answered_does_not_skip_sibling() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, DraftInterview, Flow,
+            GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending_before = base.interview.pending.clone();
+        // Model dropped mood from pending but forgot to record it in answered.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let first_pending_dropped = !patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before);
+        assert!(first_pending_dropped);
+        mark_topic_answered(&mut patched, &first_before);
+        // chat_run would pass advance_pending=false here.
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, false);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(
+            next.interview.pending.iter().any(|t| t == "framing"),
+            "framing must stay pending — freeform must not consume the sibling"
+        );
+        assert!(!next.interview.answered.iter().any(|t| t == "framing"));
+    }
+
+    #[test]
+    fn chip_sibling_does_not_promote_unrelated_dropped_first_pending() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, scrub_answered_from_pending,
+            DraftInterview, Flow, GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending_before = base.interview.pending.clone();
+        // Chip answered framing; model dropped mood from pending *and* wrongly listed it answered.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let answered_topic = "framing".to_string();
+        assert_ne!(first_before, answered_topic);
+        assert!(!patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before));
+        // chat_run restores unrelated dropped first and clears it from answered.
+        patched.interview.pending.insert(0, first_before.clone());
+        patched
+            .interview
+            .answered
+            .retain(|t| crate::draft::normalize_topic_key(t) != first_before);
+        mark_topic_answered(&mut patched, &answered_topic);
+        scrub_answered_from_pending(&mut patched);
+        let mut next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        scrub_answered_from_pending(&mut next);
+        assert!(
+            next.interview.answered.iter().any(|t| t == "framing"),
+            "chip topic must be answered"
+        );
+        assert!(
+            !next.interview.answered.iter().any(|t| t == "mood"),
+            "unrelated dropped first topic must not stay in answered"
+        );
+        assert!(
+            next.interview.pending.iter().any(|t| t == "mood"),
+            "mood must remain open after restore + scrub"
+        );
+    }
+
+    #[test]
+    fn chip_restore_does_not_reopen_prior_answered_topic() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, scrub_answered_from_pending,
+            DraftInterview, Flow, GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors, calm mood".into(),
+            interview: DraftInterview {
+                // Stale: mood still listed pending even though already answered.
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let answered_before = base.interview.answered.clone();
+        let pending_before = base.interview.pending.clone();
+        // Chip answered framing; model dropped mood from pending.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let answered_topic = "framing".to_string();
+        let already_answered = answered_before
+            .iter()
+            .any(|t| crate::draft::normalize_topic_key(t) == first_before);
+        assert!(already_answered);
+        assert!(!patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before));
+        // chat_run must NOT restore mood to pending or remove it from answered.
+        mark_topic_answered(&mut patched, &answered_topic);
+        scrub_answered_from_pending(&mut patched);
+        let mut next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        scrub_answered_from_pending(&mut next);
+        assert!(next.interview.answered.iter().any(|t| t == "framing"));
+        assert!(
+            next.interview.answered.iter().any(|t| t == "mood"),
+            "prior answered mood must stay answered"
+        );
+        assert!(
+            !next.interview.pending.iter().any(|t| t == "mood"),
+            "prior answered mood must not be reopened on pending"
+        );
+    }
+
+    #[test]
+    fn auto_pin_notice_keeps_alternatives() {
+        let cards = vec![
+            json!({ "name": "example-subject", "modelType": "LORA" }),
+            json!({ "name": "example-subject-alt", "modelType": "LORA" }),
+        ];
+        let note = note_subject_lookup(
+            "Happy to help.",
+            "chat",
+            &cards,
+            &[],
+            "",
+            Some("example-subject"),
+            None,
+        );
+        let lower = note.to_lowercase();
+        assert!(lower.contains("pinned example-subject"));
+        assert!(lower.contains("override"));
+        assert!(lower.contains("example-subject-alt"));
+    }
+
+    #[test]
+    fn plan_proposed_pin_notice_does_not_claim_pinned() {
+        let cards = vec![
+            json!({ "name": "example-subject", "modelType": "LORA" }),
+            json!({ "name": "example-subject-alt", "modelType": "LORA" }),
+        ];
+        let note = note_subject_lookup(
+            "Happy to help.",
+            "chat",
+            &cards,
+            &[],
+            "",
+            None,
+            Some("example-subject"),
+        );
+        let lower = note.to_lowercase();
+        assert!(lower.contains("confirm to pin"));
+        assert!(!lower.contains("pinned example-subject"));
+        assert!(lower.contains("example-subject-alt"));
+    }
+
+    #[test]
+    fn merge_then_apply_does_not_skip_next_pending_topic() {
+        use crate::draft::{apply_message_with, merge_patch, Flow, GenerateDraft, DraftInterview};
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Model already recorded mood answered and left framing pending.
+        let patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, false);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(
+            next.interview.pending.iter().any(|t| t == "framing"),
+            "framing must remain pending when patch already advanced mood"
+        );
+        assert!(!next.interview.answered.iter().any(|t| t == "framing"));
     }
 }

@@ -328,14 +328,23 @@ pub fn fallback_interview_questions(draft: &GenerateDraft, flow: Flow) -> Vec<Va
             .pending
             .iter()
             .filter(|t| !t.trim().is_empty())
+            .filter(|t| !topic_already_answered(draft, t))
             .take(MAX_INTERVIEW_QUESTIONS)
             .cloned()
             .collect()
     } else if draft.status == "interviewing" {
-        vec!["setting".into()]
+        // Only invent a default topic when nothing has been answered yet.
+        if draft.interview.answered.is_empty() {
+            vec!["setting".into()]
+        } else {
+            return Vec::new();
+        }
     } else {
         return Vec::new();
     };
+    if topics.is_empty() {
+        return Vec::new();
+    }
     topics
         .into_iter()
         .filter_map(|topic| topic_question_chip(&topic))
@@ -438,7 +447,79 @@ fn topic_question_chip(topic: &str) -> Option<Value> {
     }))
 }
 
+/// Canonical topic id for interview answered/pending comparisons.
+pub fn normalize_topic_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn topic_already_answered(draft: &GenerateDraft, topic: &str) -> bool {
+    let key = normalize_topic_key(topic);
+    if key.is_empty() {
+        return false;
+    }
+    draft
+        .interview
+        .answered
+        .iter()
+        .any(|t| normalize_topic_key(t) == key)
+}
+
+/// Mark a topic answered and remove it from pending.
+pub fn mark_topic_answered(draft: &mut GenerateDraft, topic: &str) {
+    let key = normalize_topic_key(topic);
+    if key.is_empty() {
+        return;
+    }
+    draft
+        .interview
+        .pending
+        .retain(|t| normalize_topic_key(t) != key);
+    if !topic_already_answered(draft, &key) {
+        draft.interview.answered.push(key);
+    }
+    if draft.interview.pending.is_empty() && draft.has_scene() {
+        draft.status = "ready".into();
+    } else if !draft.interview.pending.is_empty() {
+        draft.status = "interviewing".into();
+    }
+}
+
+/// Drop any pending topics that were already answered (model churn / stale patches).
+pub fn scrub_answered_from_pending(draft: &mut GenerateDraft) {
+    let answered: Vec<String> = draft
+        .interview
+        .answered
+        .iter()
+        .map(|t| normalize_topic_key(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    draft
+        .interview
+        .pending
+        .retain(|t| !answered.iter().any(|a| a == &normalize_topic_key(t)));
+}
+
+/// Drop question chips whose topic/id was already answered.
+pub fn filter_questions_excluding_answered(
+    questions: Vec<Value>,
+    draft: &GenerateDraft,
+) -> Vec<Value> {
+    questions
+        .into_iter()
+        .filter(|q| {
+            let topic = q
+                .get("topic")
+                .or_else(|| q.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            !topic_already_answered(draft, topic)
+        })
+        .take(MAX_INTERVIEW_QUESTIONS)
+        .collect()
+}
+
 /// Prefer model `questions`; otherwise synthesize chips for open interview topics.
+/// Already-answered topics are never re-emitted.
 pub fn resolve_interview_questions(
     parsed: Option<&Value>,
     draft: &GenerateDraft,
@@ -448,11 +529,14 @@ pub fn resolve_interview_questions(
     if has_generate_action || flow != Flow::Interview || draft.is_ready_status() {
         return Vec::new();
     }
-    let from_model = normalize_interview_questions(parsed);
+    let from_model = filter_questions_excluding_answered(
+        normalize_interview_questions(parsed),
+        draft,
+    );
     if !from_model.is_empty() {
         return from_model;
     }
-    fallback_interview_questions(draft, flow)
+    filter_questions_excluding_answered(fallback_interview_questions(draft, flow), draft)
 }
 
 pub fn wants_generate_anyway(message: &str) -> bool {
@@ -892,30 +976,52 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
             out.loras = loras;
         }
     }
-    if let Some(iv) = patch.get("interview") {
+            if let Some(iv) = patch.get("interview") {
         if let Ok(parsed) = serde_json::from_value::<DraftInterview>(iv.clone()) {
             if !parsed.answered.is_empty() {
                 for a in parsed.answered {
-                    if !out.interview.answered.iter().any(|x| x == &a) {
-                        out.interview.answered.push(a);
+                    let key = normalize_topic_key(&a);
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if !topic_already_answered(&out, &key) {
+                        out.interview.answered.push(key);
                     }
                 }
             }
             // pending replaces when provided (including empty = ready)
             if iv.get("pending").is_some() {
-                out.interview.pending = parsed.pending;
+                out.interview.pending = parsed
+                    .pending
+                    .into_iter()
+                    .map(|t| normalize_topic_key(&t))
+                    .filter(|t| !t.is_empty())
+                    .collect();
             }
             if parsed.notes.is_some() {
                 out.interview.notes = parsed.notes;
             }
         }
     }
+    scrub_answered_from_pending(&mut out);
     out
 }
 
 /// Apply message heuristics into the draft (prompt / enhance / meta / modality).
 /// Idempotent for deltas: will not append the same message twice.
 pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> GenerateDraft {
+    apply_message_with(draft, message, flow, true)
+}
+
+/// Like [`apply_message`], but `advance_pending` controls whether a short interview
+/// answer pops `pending[0]`. Pass `false` when a Workspace chip or model `draftPatch`
+/// already recorded the answered topic this turn.
+pub fn apply_message_with(
+    draft: &GenerateDraft,
+    message: &str,
+    flow: Flow,
+    advance_pending: bool,
+) -> GenerateDraft {
     let mut out = draft.clone();
     let msg = message.trim();
     if msg.is_empty() {
@@ -979,9 +1085,15 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 && !is_ready_confirm(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
-                if out.interview.pending.is_empty() && !out.has_scene() {
+                // Short freeform answers advance the first open topic — unless the caller
+                // already recorded the answered topic (chip / draftPatch) this turn.
+                if advance_pending && !out.interview.pending.is_empty() {
+                    let topic = out.interview.pending[0].clone();
+                    mark_topic_answered(&mut out, &topic);
+                } else if out.interview.pending.is_empty() && !out.has_scene() {
                     out.interview.pending = default_pending_topics(msg);
                 }
+                scrub_answered_from_pending(&mut out);
                 if out.has_scene() && out.interview.pending.is_empty() {
                     out.status = "ready".into();
                 } else {
@@ -989,8 +1101,12 @@ pub fn apply_message(draft: &GenerateDraft, message: &str, flow: Flow) -> Genera
                 }
             } else {
                 if out.interview.pending.is_empty() && !out.has_scene() {
-                    out.interview.pending = default_pending_topics(msg);
+                    out.interview.pending = default_pending_topics(msg)
+                        .into_iter()
+                        .filter(|t| !topic_already_answered(&out, t))
+                        .collect();
                 }
+                scrub_answered_from_pending(&mut out);
                 if out.has_scene() && out.interview.pending.is_empty() {
                     out.status = "ready".into();
                 } else {
@@ -1645,6 +1761,64 @@ mod tests {
         d.status = "ready".into();
         d.last_artifact_id = None;
         assert!(d.is_auto_continue_ready());
+    }
+
+    #[test]
+    fn answered_topics_are_not_reasked() {
+        let mut d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject in a quiet room".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        mark_topic_answered(&mut d, "setting");
+        assert!(!d.interview.pending.iter().any(|t| t == "setting"));
+        assert!(d.interview.answered.iter().any(|t| t == "setting"));
+        // Stale pending that repeats an answered topic is scrubbed.
+        d.interview.pending.push("subject".into());
+        scrub_answered_from_pending(&mut d);
+        assert!(!d.interview.pending.iter().any(|t| t == "subject"));
+
+        let raw = json!([
+            {
+                "id": "setting",
+                "topic": "setting",
+                "text": "What setting?",
+                "choices": [{ "id": "a", "label": "Outdoor daylight", "value": "Outdoor daylight" }]
+            },
+            {
+                "id": "mood",
+                "topic": "mood",
+                "text": "What mood?",
+                "choices": [{ "id": "b", "label": "Calm and soft", "value": "Calm and soft" }]
+            }
+        ]);
+        let qs = resolve_interview_questions(Some(&raw), &d, Flow::Interview, false);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0]["topic"], "mood");
+    }
+
+    #[test]
+    fn short_interview_answer_advances_pending_topic() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = apply_message(&d, "Calm and soft", Flow::Interview);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(!next.interview.pending.iter().any(|t| t == "mood"));
+        assert!(next.interview.pending.iter().any(|t| t == "framing"));
+        assert!(next.prompt.to_ascii_lowercase().contains("calm"));
     }
 
     #[test]
