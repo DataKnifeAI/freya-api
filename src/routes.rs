@@ -288,8 +288,13 @@ fn pick_high_confidence_lora_match<'a>(
     if best_score >= 1.0 {
         return if second < 1.0 { Some(best) } else { None };
     }
-    // Near-exact / substring needs a clear gap (or be the only candidate).
-    if scored.len() == 1 || best_score - second >= 0.12 {
+    // Near-exact (name/path starts with query, 0.94) beats weaker substring (0.88)
+    // when it is strictly best. Tied near-exact hits do not auto-pin.
+    if best_score >= 0.94 {
+        return if best_score > second { Some(best) } else { None };
+    }
+    // Weaker high-confidence (substring-only) only when it is the sole candidate.
+    if scored.len() == 1 {
         Some(best)
     } else {
         None
@@ -4891,24 +4896,18 @@ async fn chat_run(
     };
 
     let answered_before_patch = draft.interview.answered.clone();
-    let pending_before_patch = draft.interview.pending.clone();
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
-    let patch_advanced_interview = draft.interview.answered.iter().any(|a| {
+    // Only a newly recorded answered topic counts as "already advanced".
+    // Models often rewrite `pending` every interview turn without answering —
+    // that must not skip freeform mark_topic_answered.
+    let patch_recorded_answer = draft.interview.answered.iter().any(|a| {
         let key = crate::draft::normalize_topic_key(a);
         !answered_before_patch
             .iter()
             .any(|b| crate::draft::normalize_topic_key(b) == key)
-    }) || draft.interview.pending.len() != pending_before_patch.len()
-        || draft
-            .interview
-            .pending
-            .iter()
-            .zip(pending_before_patch.iter())
-            .any(|(a, b)| {
-                crate::draft::normalize_topic_key(a) != crate::draft::normalize_topic_key(b)
-            });
+    });
     let explicit_topic = req
         .answered_topic
         .as_deref()
@@ -4916,10 +4915,10 @@ async fn chat_run(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     // Fast-paths already applied once; skip a second pass that would double-append deltas.
-    // When the model draftPatch or a Workspace chip already advanced interview topics,
+    // When draftPatch added an answered topic or a Workspace chip sent answeredTopic,
     // do not also pop pending[0] (that would skip the next sibling question).
     if !draft_applied {
-        let advance_pending = explicit_topic.is_none() && !patch_advanced_interview;
+        let advance_pending = explicit_topic.is_none() && !patch_recorded_answer;
         draft = crate::draft::apply_message_with(
             &draft,
             &req.message,
@@ -9507,6 +9506,76 @@ mod route_footer_tests {
             pick_high_confidence_lora_match(&cards, "example-subject-portrait", &[]).is_none()
         );
         assert!(lora_match_confidence("example-subject-portrait", &cards[0]) < 0.94);
+    }
+
+    #[test]
+    fn near_exact_beats_substring_alternative() {
+        let cards = vec![
+            json!({
+                "name": "example-subject",
+                "modelType": "LORA",
+                "path": "loras/example-subject.safetensors"
+            }),
+            json!({
+                "name": "cool-example-subject-style",
+                "modelType": "LORA",
+                "path": "loras/cool-example-subject-style.safetensors"
+            }),
+        ];
+        // First card is near-exact (starts with query → 0.94 if not exact… or 1.0 if exact name).
+        // Use a query that is a prefix of the first name but only a substring of the second.
+        let winner = pick_high_confidence_lora_match(&cards, "example-subj", &[]);
+        assert_eq!(
+            winner.and_then(|c| c.get("name")).and_then(|n| n.as_str()),
+            Some("example-subject")
+        );
+        assert!(lora_match_confidence("example-subj", &cards[0]) >= 0.94);
+        assert!(
+            lora_match_confidence("example-subj", &cards[0])
+                > lora_match_confidence("example-subj", &cards[1])
+        );
+    }
+
+    #[test]
+    fn pending_rewrite_alone_still_advances_freeform_answer() {
+        use crate::draft::{apply_message_with, merge_patch, DraftInterview, Flow, GenerateDraft};
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let answered_before = base.interview.answered.clone();
+        // Model rewrote pending order/list without recording a new answered topic.
+        let patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject"],
+                    "pending": ["framing", "mood"]
+                }
+            }),
+        );
+        let patch_recorded_answer = patched.interview.answered.iter().any(|a| {
+            let key = crate::draft::normalize_topic_key(a);
+            !answered_before
+                .iter()
+                .any(|b| crate::draft::normalize_topic_key(b) == key)
+        });
+        // Simulate chat_run: pending-only rewrite → freeform may still advance pending[0].
+        assert!(!patch_recorded_answer);
+        assert_eq!(patched.interview.pending, vec!["framing".to_string(), "mood".to_string()]);
+        let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, true);
+        assert!(
+            next.interview.answered.iter().any(|t| t == "framing"),
+            "freeform should advance the first pending topic after a pending-only rewrite"
+        );
+        assert!(!next.interview.pending.iter().any(|t| t == "framing"));
+        assert!(next.interview.pending.iter().any(|t| t == "mood"));
     }
 
     #[test]
