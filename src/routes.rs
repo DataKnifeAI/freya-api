@@ -4942,15 +4942,20 @@ async fn chat_run(
                     crate::draft::mark_topic_answered(&mut draft, &key);
                 }
                 Some(_) => {
-                    // Chip answered a sibling; put the unrelated dropped topic back.
+                    // Chip answered a sibling; put the unrelated dropped topic back
+                    // and clear it from answered so scrub_answered_from_pending cannot
+                    // remove it again if the model also recorded that topic.
                     if !draft
                         .interview
                         .pending
                         .iter()
                         .any(|p| crate::draft::normalize_topic_key(p) == key)
                     {
-                        draft.interview.pending.insert(0, key);
+                        draft.interview.pending.insert(0, key.clone());
                     }
+                    draft.interview.answered.retain(|t| {
+                        crate::draft::normalize_topic_key(t) != key
+                    });
                 }
             }
         }
@@ -9681,8 +9686,8 @@ mod route_footer_tests {
     #[test]
     fn chip_sibling_does_not_promote_unrelated_dropped_first_pending() {
         use crate::draft::{
-            apply_message_with, mark_topic_answered, merge_patch, DraftInterview, Flow,
-            GenerateDraft,
+            apply_message_with, mark_topic_answered, merge_patch, scrub_answered_from_pending,
+            DraftInterview, Flow, GenerateDraft,
         };
         let base = GenerateDraft {
             status: "interviewing".into(),
@@ -9695,12 +9700,12 @@ mod route_footer_tests {
             ..Default::default()
         };
         let pending_before = base.interview.pending.clone();
-        // Chip answered framing; model rewrite dropped mood from pending by mistake.
+        // Chip answered framing; model dropped mood from pending *and* wrongly listed it answered.
         let mut patched = merge_patch(
             &base,
             &json!({
                 "interview": {
-                    "answered": ["subject"],
+                    "answered": ["subject", "mood"],
                     "pending": ["framing"]
                 }
             }),
@@ -9716,21 +9721,27 @@ mod route_footer_tests {
             .pending
             .iter()
             .any(|p| crate::draft::normalize_topic_key(p) == first_before));
-        // chat_run restores unrelated dropped first instead of marking it answered.
+        // chat_run restores unrelated dropped first and clears it from answered.
         patched.interview.pending.insert(0, first_before.clone());
+        patched
+            .interview
+            .answered
+            .retain(|t| crate::draft::normalize_topic_key(t) != first_before);
         mark_topic_answered(&mut patched, &answered_topic);
-        let next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        scrub_answered_from_pending(&mut patched);
+        let mut next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        scrub_answered_from_pending(&mut next);
         assert!(
             next.interview.answered.iter().any(|t| t == "framing"),
             "chip topic must be answered"
         );
         assert!(
             !next.interview.answered.iter().any(|t| t == "mood"),
-            "unrelated dropped first topic must not be auto-completed"
+            "unrelated dropped first topic must not stay in answered"
         );
         assert!(
             next.interview.pending.iter().any(|t| t == "mood"),
-            "mood must remain open after restore"
+            "mood must remain open after restore + scrub"
         );
     }
 
