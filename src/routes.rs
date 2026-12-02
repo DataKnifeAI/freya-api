@@ -4563,7 +4563,10 @@ async fn chat_run(
         }
         if matches!(media_ask, crate::router::DirectMedia::Series) {
             draft.modality = "series".into();
-            let mut args = json!({ "goal": draft.prompt.clone() });
+            // Same prompt resolution as picture (`prompt_for_generate`) — do not gate only
+            // on draft.prompt, or a message-only scene is wrongly treated as empty.
+            let (action_type, mut args) =
+                crate::draft::draft_to_generate_args(&draft, &req.message);
             if planned_gen_has_prompt(&args) {
                 let reply = if mode == "plan" {
                     "Ready to generate a short series — press Generate to run it.".to_string()
@@ -4573,10 +4576,7 @@ async fn chat_run(
                 stamp_gen_args(&mut args, &req.message);
                 (
                     reply,
-                    vec![PlannedAction {
-                        action_type: "run_session".into(),
-                        args,
-                    }],
+                    vec![PlannedAction { action_type, args }],
                 )
             } else {
                 (
