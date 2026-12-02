@@ -28,3 +28,15 @@ jobs:
 
       - name: Unit tests
         run: cargo test
+
+  push-to-gitlab:
+    name: Push to GitLab
+    uses: DataKnifeAI/github-workflows/.github/workflows/reusable-gitlab-mirror-push.yml@main
+    needs: [cargo]
+    if: >-
+      always() &&
+      needs.cargo.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    secrets: inherit
+    with:
+      gitlab_mirror_path: dk-raas/dkai/tools/freya-api
