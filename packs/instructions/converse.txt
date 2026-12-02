@@ -34,9 +34,9 @@ Reply with JSON only (no markdown fences):
       "text": "What setting should we use?",
       "allowCustom": true,
       "choices": [
-        { "id": "outdoor", "label": "Outdoor daylight", "value": "example-setting-outdoor" },
-        { "id": "indoor", "label": "Indoor studio", "value": "example-setting-indoor" },
-        { "id": "moody", "label": "Moody night", "value": "example-setting-moody" }
+        { "id": "outdoor", "label": "Outdoor daylight", "value": "Outdoor daylight" },
+        { "id": "indoor", "label": "Indoor studio", "value": "Indoor studio" },
+        { "id": "moody", "label": "Moody night", "value": "Moody night" }
       ]
     }
   ],
@@ -78,7 +78,7 @@ Action types (use only when needed):
 - generate_video — gif or video (modality gif|video). Prefer when they ask for motion/animation/clip; Freya’s router may also inject this for gif/video intents.
 - search_civitai — required type, one call per type: LORA, LoCon, DoRA, LyCORIS, Checkpoint, TextualInversion (embedding), VAE. Installed matches first; does not pin or download. Model is not a Civitai type. query is only the subject: a character or asset name, 2–6 words. Prefer the proper noun. "are you able to make an image of Frankie Foster?" searches Frankie Foster. Do not put the question, the verb, scene prose, clothing, or lighting in query.
 - civitai_images — community posts made with a Civitai model (Workspace community strip / Agent → Gallery). Prefer pinned or suggested LoRA modelId + modelVersionId; optional query (short subject from the draft) and tags (neutral style tokens or numeric tag ids) narrow results. When interview needs more visual ideas, call civitai_images in addition to search_civitai — not only LoRA rows. Each post includes checkpoint, checkpointInstalled, checkpointDifferent, and missingResources. Does not download, pin, or change the base. If they ask which checkpoint a post used, say the checkpoint name and whether it is installed or a different base, in one sentence. Do not paste prompts, resources, or that list into reply. To keep one post's sampler settings, call set_generation_meta.
-- questions — interview only. ≤3 groups, prefer 1 primary. choices[].value is the user message text sent when a chip is clicked. allowCustom:true (default) lets them type a custom answer. Leave questions empty on generate/iterate turns. LoRA pin/install confirmations stay on question / pendingQuestion, not this array.
+- questions — interview only. ≤3 groups, prefer 1 primary. choices[].value is the real answer text sent when a chip is clicked (usually the same wording as label — e.g. "Outdoor daylight", never a placeholder token). allowCustom:true (default) lets them type a custom answer. Leave questions empty on generate/iterate turns. LoRA pin/install confirmations stay on question / pendingQuestion, not this array.
 - suggest_ideas — propose alternative scene ideas (no generate)
 - install_asset — enqueue a Civitai download when they ask to install. Pass versionId or modelId from missingResources (or a known downloadUrl) plus destPath. Does not pin. Does not change the current base. Skip files that are already installed. A name or hash with no Civitai id cannot be downloaded.
 - run_session — plan + generate a small batch exploring a goal; optional styleRef

@@ -7373,7 +7373,11 @@ fn parse_civitai_image_tags(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// Fill missing LoRA ids / subject query from session pins when the model omitted them.
+/// Fill missing LoRA model/version ids from session pins when the model omitted them.
+///
+/// Does **not** invent a `query` from pin display names / filenames — when ids are
+/// present (or filled here), the gallery is already scoped; a local name filter would
+/// over-drop community posts whose prompts do not echo the pin string.
 fn enrich_civitai_images_args(args: &mut Value, pinned: &[LoraIn]) {
     let Some(obj) = args.as_object_mut() else {
         return;
@@ -7382,34 +7386,23 @@ fn enrich_civitai_images_args(args: &mut Value, pinned: &[LoraIn]) {
     let has_version = json_i64(obj.get("modelVersionId"))
         .filter(|n| *n > 0)
         .is_some();
-    if !has_model || !has_version {
-        if let Some(pin) = pinned.iter().find(|l| {
-            l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
-        }) {
-            if !has_model {
-                if let Some(mid) = pin.model_id.filter(|n| *n > 0) {
-                    obj.insert("modelId".into(), json!(mid));
-                }
-            }
-            if !has_version {
-                if let Some(vid) = pin.version_id.filter(|n| *n > 0) {
-                    obj.insert("modelVersionId".into(), json!(vid));
-                }
-            }
+    if has_model && has_version {
+        return;
+    }
+    // Prefer one pin that already carries ids so modelId/versionId stay paired.
+    let Some(pin) = pinned.iter().find(|l| {
+        l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
+    }) else {
+        return;
+    };
+    if !has_model {
+        if let Some(mid) = pin.model_id.filter(|n| *n > 0) {
+            obj.insert("modelId".into(), json!(mid));
         }
     }
-    let q_empty = obj
-        .get("query")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none();
-    if q_empty {
-        if let Some(pin) = pinned.iter().find(|l| !l.name.trim().is_empty()) {
-            let short = subject_query(&pin.name);
-            if short.chars().count() >= 2 {
-                obj.insert("query".into(), json!(short));
-            }
+    if !has_version {
+        if let Some(vid) = pin.version_id.filter(|n| *n > 0) {
+            obj.insert("modelVersionId".into(), json!(vid));
         }
     }
 }
@@ -8659,7 +8652,7 @@ mod route_footer_tests {
             "text": "What setting should we use?",
             "allowCustom": true,
             "choices": [
-              { "id": "outdoor", "label": "Outdoor daylight", "value": "example-setting-outdoor" }
+              { "id": "outdoor", "label": "Outdoor daylight", "value": "Outdoor daylight" }
             ]
           }],
           "actions": []
@@ -8668,24 +8661,39 @@ mod route_footer_tests {
         assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
         let qs = crate::draft::normalize_interview_questions(parsed.questions.as_ref());
         assert_eq!(qs.len(), 1);
-        assert_eq!(qs[0]["choices"][0]["value"], "example-setting-outdoor");
+        assert_eq!(qs[0]["choices"][0]["value"], "Outdoor daylight");
     }
 
     #[test]
     fn enrich_civitai_images_args_from_pins() {
         let mut args = json!({});
-        let pins = vec![LoraIn {
-            name: "example-lora".into(),
-            scale: 0.8,
-            path: Some("loras/example-lora.safetensors".into()),
-            base_model: Some("ExampleFamily".into()),
-            version_id: Some(2002),
-            model_id: Some(1001),
-        }];
+        let pins = vec![
+            LoraIn {
+                name: "other-named-pin".into(),
+                scale: 1.0,
+                path: None,
+                base_model: None,
+                version_id: None,
+                model_id: None,
+            },
+            LoraIn {
+                name: "example-lora".into(),
+                scale: 0.8,
+                path: Some("loras/example-lora.safetensors".into()),
+                base_model: Some("ExampleFamily".into()),
+                version_id: Some(2002),
+                model_id: Some(1001),
+            },
+        ];
         enrich_civitai_images_args(&mut args, &pins);
         assert_eq!(args["modelId"], 1001);
         assert_eq!(args["modelVersionId"], 2002);
-        assert_eq!(args["query"], "example-lora");
+        // Ids already scope the gallery — do not invent a pin-name query filter.
+        assert!(args.get("query").is_none());
+        // When ids are already set, leave query alone (even if empty).
+        let mut scoped = json!({ "modelId": 1001, "modelVersionId": 2002 });
+        enrich_civitai_images_args(&mut scoped, &pins);
+        assert!(scoped.get("query").is_none());
         let tags = parse_civitai_image_tags(Some(&json!(["example-tag", 12, ""])));
         assert_eq!(tags, vec!["example-tag".to_string(), "12".to_string()]);
     }

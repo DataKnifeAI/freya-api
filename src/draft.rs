@@ -298,7 +298,8 @@ pub fn normalize_interview_questions(raw: Option<&Value>) -> Vec<Value> {
 
 /// Generic Workspace chips when the model interviews without emitting `questions[]`.
 ///
-/// Uses `example-*` choice values only (privacy). Prefer model-authored choices when present.
+/// `choices[].value` is the real answer text sent on click (same wording as the label).
+/// Prefer model-authored choices when present.
 pub fn fallback_interview_questions(draft: &GenerateDraft, flow: Flow) -> Vec<Value> {
     if flow != Flow::Interview {
         return Vec::new();
@@ -336,87 +337,84 @@ fn topic_question_chip(topic: &str) -> Option<Value> {
     if key.is_empty() {
         return None;
     }
-    let (text, choices): (&str, &[(&str, &str, &str)]) = match key.as_str() {
+    // (id, label); value equals label so a chip click sends the real answer text.
+    let (text, choices): (&str, &[(&str, &str)]) = match key.as_str() {
         "setting" | "scene" | "location" => (
             "What setting should we use?",
             &[
-                ("outdoor", "Outdoor daylight", "example-setting-outdoor"),
-                ("indoor", "Indoor studio", "example-setting-indoor"),
-                ("moody", "Moody night", "example-setting-moody"),
+                ("outdoor", "Outdoor daylight"),
+                ("indoor", "Indoor studio"),
+                ("moody", "Moody night"),
             ],
         ),
         "mood" | "atmosphere" | "vibe" => (
             "What mood should we aim for?",
             &[
-                ("bright", "Bright and cheerful", "example-mood-bright"),
-                ("calm", "Calm and soft", "example-mood-calm"),
-                ("dramatic", "Dramatic contrast", "example-mood-dramatic"),
+                ("bright", "Bright and cheerful"),
+                ("calm", "Calm and soft"),
+                ("dramatic", "Dramatic contrast"),
             ],
         ),
         "framing" | "shot" | "composition" => (
             "What framing should we use?",
             &[
-                ("close", "Close-up", "example-framing-close"),
-                ("medium", "Medium shot", "example-framing-medium"),
-                ("wide", "Wide shot", "example-framing-wide"),
+                ("close", "Close-up"),
+                ("medium", "Medium shot"),
+                ("wide", "Wide shot"),
             ],
         ),
         "pose" | "stance" => (
             "What pose should we use?",
             &[
-                ("standing", "Standing", "example-pose-standing"),
-                ("seated", "Seated", "example-pose-seated"),
-                ("action", "Action pose", "example-pose-action"),
+                ("standing", "Standing"),
+                ("seated", "Seated"),
+                ("action", "Action pose"),
             ],
         ),
         "expression" | "face" => (
             "What expression should we use?",
             &[
-                ("neutral", "Neutral", "example-expression-neutral"),
-                ("smile", "Soft smile", "example-expression-smile"),
-                ("intense", "Intense", "example-expression-intense"),
+                ("neutral", "Neutral"),
+                ("smile", "Soft smile"),
+                ("intense", "Intense"),
             ],
         ),
         "palette" | "color" | "colours" | "colors" => (
             "What color palette should we use?",
             &[
-                ("warm", "Warm tones", "example-palette-warm"),
-                ("cool", "Cool tones", "example-palette-cool"),
-                ("mono", "Muted mono", "example-palette-mono"),
+                ("warm", "Warm tones"),
+                ("cool", "Cool tones"),
+                ("mono", "Muted mono"),
             ],
         ),
         "size" | "format" | "aspect" => (
             "What size or format should we use?",
             &[
-                ("square", "Square", "example-size-square"),
-                ("portrait", "Portrait", "example-size-portrait"),
-                ("landscape", "Landscape", "example-size-landscape"),
+                ("square", "Square"),
+                ("portrait", "Portrait"),
+                ("landscape", "Landscape"),
             ],
         ),
         "subject" | "who" | "character" => (
             "Who or what is the main subject?",
             &[
-                ("solo", "Single subject", "example-subject-solo"),
-                ("pair", "Two subjects", "example-subject-pair"),
-                ("group", "Small group", "example-subject-group"),
+                ("solo", "Single subject"),
+                ("pair", "Two subjects"),
+                ("group", "Small group"),
             ],
         ),
         _ => (
             "What should we lock in next?",
-            &[
-                ("a", "Option A", "example-option-a"),
-                ("b", "Option B", "example-option-b"),
-                ("c", "Option C", "example-option-c"),
-            ],
+            &[("a", "Option A"), ("b", "Option B"), ("c", "Option C")],
         ),
     };
     let choices_json: Vec<Value> = choices
         .iter()
-        .map(|(id, label, value)| {
+        .map(|(id, label)| {
             json!({
                 "id": id,
                 "label": label,
-                "value": value,
+                "value": label,
             })
         })
         .collect();
@@ -1590,7 +1588,8 @@ mod tests {
         let qs = fallback_interview_questions(&d, Flow::Interview);
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0]["topic"], "setting");
-        assert_eq!(qs[0]["choices"][0]["value"], "example-setting-outdoor");
+        assert_eq!(qs[0]["choices"][0]["value"], "Outdoor daylight");
+        assert_eq!(qs[0]["choices"][0]["label"], "Outdoor daylight");
         assert!(qs[0]["allowCustom"].as_bool().unwrap());
         assert!(resolve_interview_questions(None, &d, Flow::Generate, false).is_empty());
         assert!(resolve_interview_questions(None, &d, Flow::Interview, true).is_empty());

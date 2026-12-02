@@ -684,41 +684,66 @@ impl CivitaiClient {
             return Err(anyhow!("modelId or modelVersionId is required"));
         }
         let limit = filter.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
-        let cursor = clean_image_cursor(filter.cursor);
-        let page = if cursor.is_some() {
-            None
-        } else {
-            filter.page.filter(|n| *n > 0 && *n <= 10_000)
-        };
         let tag_ids = numeric_tag_ids(filter.tags);
-        // Fetch a wider page when local query/tag text filters will trim results.
-        let fetch_limit = if filter.query.map(str::trim).filter(|s| !s.is_empty()).is_some()
-            || filter.tags.iter().any(|t| !t.trim().is_empty() && t.parse::<i64>().is_err())
-        {
-            (limit.saturating_mul(3)).clamp(limit, COMMUNITY_IMAGE_LIMIT_MAX)
+        let local_filter = filter.query.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            || filter
+                .tags
+                .iter()
+                .any(|t| !t.trim().is_empty() && t.parse::<i64>().is_err());
+
+        let (mut items, next_cursor, next_page) = if local_filter {
+            // Walk upstream pages until we fill `limit` matches (or exhaust / hit a walk cap).
+            // Never return an unfiltered nextCursor after truncating filtered surplus — that
+            // would skip already-matched posts on the next client page.
+            let start_cursor = clean_image_cursor(filter.cursor);
+            let start_page = if start_cursor.is_some() {
+                None
+            } else {
+                filter.page.filter(|n| *n > 0 && *n <= 10_000)
+            };
+            self.community_images_filtered_walk(
+                model_id,
+                version_id,
+                filter.allow_nsfw,
+                limit,
+                start_cursor,
+                start_page,
+                &tag_ids,
+                filter.query,
+                filter.tags,
+            )
+            .await?
         } else {
-            limit
+            let cursor = clean_image_cursor(filter.cursor);
+            let page = if cursor.is_some() {
+                None
+            } else {
+                filter.page.filter(|n| *n > 0 && *n <= 10_000)
+            };
+            let url = images_list_url_filtered(
+                model_id,
+                version_id,
+                filter.allow_nsfw,
+                limit,
+                cursor.as_deref(),
+                page,
+                &tag_ids,
+            );
+            let v = self
+                .get_public_json(&url)
+                .await
+                .context("civitai community images")?;
+            let mut items =
+                parse_community_images_limited(&v, version_id, filter.allow_nsfw, limit as usize);
+            items = dedupe_community_images(items);
+            let (next_cursor, next_page) = if items.is_empty() {
+                (None, None)
+            } else {
+                images_next(&v)
+            };
+            (items, next_cursor, next_page)
         };
-        let url = images_list_url_filtered(
-            model_id,
-            version_id,
-            filter.allow_nsfw,
-            fetch_limit,
-            cursor.as_deref(),
-            page,
-            &tag_ids,
-        );
-        let v = self
-            .get_public_json(&url)
-            .await
-            .context("civitai community images")?;
-        let mut items =
-            parse_community_images_limited(&v, version_id, filter.allow_nsfw, fetch_limit as usize);
-        items = dedupe_community_images(items);
-        items = filter_community_images_by_context(items, filter.query, filter.tags);
-        if items.len() > limit as usize {
-            items.truncate(limit as usize);
-        }
+
         // Hash/version enrich is best-effort and yields when the shared gate is busy so
         // the listing itself is not starved into "rate limit exceeds request deadline".
         if self.gate.should_defer_background() {
@@ -726,16 +751,102 @@ impl CivitaiClient {
         } else {
             self.fill_resource_ids(&mut items).await;
         }
-        let (next_cursor, next_page) = if items.is_empty() {
-            (None, None)
-        } else {
-            images_next(&v)
-        };
         Ok(CommunityImagePage {
             items,
             next_cursor,
             next_page,
         })
+    }
+
+    /// Collect up to `limit` locally filtered matches across a few upstream pages.
+    #[allow(clippy::too_many_arguments)]
+    async fn community_images_filtered_walk(
+        &self,
+        model_id: Option<i64>,
+        version_id: Option<i64>,
+        allow_nsfw: bool,
+        limit: u32,
+        start_cursor: Option<String>,
+        start_page: Option<u32>,
+        tag_ids: &[i64],
+        query: Option<&str>,
+        tags: &[String],
+    ) -> Result<(Vec<CommunityImage>, Option<String>, Option<u32>)> {
+        /// Cap how many upstream pages we scan for one client page of filtered results.
+        const WALK_CAP: u32 = 5;
+        let fetch_limit = (limit.saturating_mul(2)).clamp(limit, COMMUNITY_IMAGE_LIMIT_MAX);
+        let mut acc: Vec<CommunityImage> = Vec::new();
+        let mut cursor = start_cursor;
+        let mut page = if cursor.is_some() { None } else { start_page };
+        let mut upstream_next_cursor: Option<String> = None;
+        let mut upstream_next_page: Option<u32> = None;
+        let mut discarded_surplus = false;
+
+        for _ in 0..WALK_CAP {
+            let url = images_list_url_filtered(
+                model_id,
+                version_id,
+                allow_nsfw,
+                fetch_limit,
+                cursor.as_deref(),
+                page,
+                tag_ids,
+            );
+            let v = self
+                .get_public_json(&url)
+                .await
+                .context("civitai community images")?;
+            let mut batch =
+                parse_community_images_limited(&v, version_id, allow_nsfw, fetch_limit as usize);
+            batch = dedupe_community_images(batch);
+            batch = filter_community_images_by_context(batch, query, tags);
+
+            let (next_c, next_p) = images_next(&v);
+            upstream_next_cursor = next_c;
+            upstream_next_page = next_p;
+
+            if batch.is_empty() {
+                if upstream_next_cursor.is_none() && upstream_next_page.is_none() {
+                    break;
+                }
+                cursor = upstream_next_cursor.clone();
+                page = if cursor.is_some() {
+                    None
+                } else {
+                    upstream_next_page
+                };
+                continue;
+            }
+
+            let need = (limit as usize).saturating_sub(acc.len());
+            if batch.len() > need {
+                acc.extend(batch.into_iter().take(need));
+                discarded_surplus = true;
+                break;
+            }
+            acc.extend(batch);
+            if acc.len() >= limit as usize {
+                break;
+            }
+            if upstream_next_cursor.is_none() && upstream_next_page.is_none() {
+                break;
+            }
+            cursor = upstream_next_cursor.clone();
+            page = if cursor.is_some() {
+                None
+            } else {
+                upstream_next_page
+            };
+        }
+
+        let (next_cursor, next_page) = filtered_images_next_page(
+            acc.len(),
+            limit as usize,
+            discarded_surplus,
+            upstream_next_cursor,
+            upstream_next_page,
+        );
+        Ok((acc, next_cursor, next_page))
     }
 
     /// Fill Civitai version ids for generation resources that only named a hash,
@@ -1526,6 +1637,28 @@ fn numeric_tag_ids(tags: &[String]) -> Vec<i64> {
             s.parse::<i64>().ok().filter(|n| *n > 0)
         })
         .collect()
+}
+
+/// Pagination after local query/tag filtering.
+///
+/// If we discarded already-matched surplus to fit `limit`, do not return upstream next
+/// (that would skip those matches). Otherwise only continue when the client page is full
+/// and upstream still has more to scan.
+fn filtered_images_next_page(
+    matched: usize,
+    limit: usize,
+    discarded_surplus: bool,
+    upstream_next_cursor: Option<String>,
+    upstream_next_page: Option<u32>,
+) -> (Option<String>, Option<u32>) {
+    if discarded_surplus {
+        return (None, None);
+    }
+    if matched >= limit && (upstream_next_cursor.is_some() || upstream_next_page.is_some()) {
+        (upstream_next_cursor, upstream_next_page)
+    } else {
+        (None, None)
+    }
 }
 
 /// Narrow community posts by free-text `query` and non-numeric tag names (prompt match).
@@ -2588,6 +2721,28 @@ mod tests {
         assert!(!is_civitai_model_missing(
             "already installed at loras/x.safetensors"
         ));
+    }
+
+    #[test]
+    fn filtered_images_next_page_skips_broken_cursors() {
+        assert_eq!(
+            filtered_images_next_page(20, 20, true, Some("c1".into()), None),
+            (None, None),
+            "surplus truncate must not advertise upstream next"
+        );
+        assert_eq!(
+            filtered_images_next_page(0, 20, false, Some("c1".into()), None),
+            (None, None),
+            "empty filtered page must not clear the walk by advertising next alone"
+        );
+        assert_eq!(
+            filtered_images_next_page(20, 20, false, Some("c2".into()), None),
+            (Some("c2".into()), None)
+        );
+        assert_eq!(
+            filtered_images_next_page(5, 20, false, None, Some(3)),
+            (None, None)
+        );
     }
 
     #[test]
