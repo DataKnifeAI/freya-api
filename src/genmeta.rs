@@ -614,36 +614,60 @@ pub fn settings_command_only(message: &str) -> bool {
 }
 
 fn strip_wh_tokens(lower: &str) -> String {
-    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(lower.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'*') {
-                let mut j = i + 1;
-                let h_start = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > h_start {
-                    if clean_size_wh(&lower[start..j]).is_some() {
-                        out.push(' ');
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-            out.push_str(&lower[start..i]);
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
+    let mut cursor = 0;
+    while let Some((start, end, _)) = find_wh_span(&lower[cursor..]) {
+        let abs_start = cursor + start;
+        let abs_end = cursor + end;
+        out.push_str(&lower[cursor..abs_start]);
+        out.push(' ');
+        cursor = abs_end;
     }
+    out.push_str(&lower[cursor..]);
     out
+}
+
+/// First `WIDTHxHEIGHT` span: separator `x` / `*` / `×`, optional spaces around it.
+fn find_wh_span(lower: &str) -> Option<(usize, usize, String)> {
+    let chars: Vec<(usize, char)> = lower.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = chars[i].0;
+        let mut j = i;
+        while j < chars.len() && chars[j].1.is_ascii_digit() {
+            j += 1;
+        }
+        let mut k = j;
+        while k < chars.len() && chars[k].1.is_whitespace() {
+            k += 1;
+        }
+        if k < chars.len() && matches!(chars[k].1, 'x' | '*' | '×') {
+            k += 1;
+            while k < chars.len() && chars[k].1.is_whitespace() {
+                k += 1;
+            }
+            let h_start = k;
+            while k < chars.len() && chars[k].1.is_ascii_digit() {
+                k += 1;
+            }
+            if k > h_start {
+                let end = if k < chars.len() {
+                    chars[k].0
+                } else {
+                    lower.len()
+                };
+                if let Some(sz) = clean_size_wh(&lower[start..end]) {
+                    return Some((start, end, sz));
+                }
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
 }
 
 /// The message is only a request to repeat, with no new scene.
@@ -787,7 +811,10 @@ pub fn size_alias(raw: &str) -> Option<&'static str> {
         }
         "portrait" | "vertical" | "tall" => Some("832x1216"),
         "square" | "1:1" | "1/1" => Some("1024x1024"),
-        "landscape" | "widescreen" | "horizontal" | "16:9" | "16/9" => Some("1216x832"),
+        // Generic landscape stays on the SDXL 3:2 pair (with portrait 832x1216).
+        "landscape" | "horizontal" => Some("1216x832"),
+        // Explicit 16:9 / widescreen → true 16:9 pair of phone 768x1344.
+        "widescreen" | "16:9" | "16/9" => Some("1344x768"),
         "wallpaper" | "mobilewallpaper" | "phonewallpaper" => Some("768x1344"),
         _ => None,
     }
@@ -936,31 +963,9 @@ fn sampler_phrase(lower: &str) -> Option<String> {
 
 /// Pull a size from chat without treating every "portrait of …" scene as a resize.
 fn capture_size(lower: &str) -> Option<String> {
-    // Explicit WIDTHxHEIGHT / WIDTH*HEIGHT wins.
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'*') {
-                i += 1;
-                let h_start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i > h_start {
-                    let token = &lower[start..i];
-                    if let Some(sz) = clean_size_wh(token) {
-                        return Some(sz);
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
+    // Explicit WIDTHxHEIGHT (x/* /×, optional spaces) wins.
+    if let Some((_, _, sz)) = find_wh_span(lower) {
+        return Some(sz);
     }
 
     // Ratios are unambiguous size asks.
@@ -968,13 +973,14 @@ fn capture_size(lower: &str) -> Option<String> {
         return Some("768x1344".into());
     }
     if lower.contains("16:9") || lower.contains("16 / 9") || lower.contains("16/9") {
-        return Some("1216x832".into());
+        return Some("1344x768".into());
     }
     if lower.contains("1:1") || lower.contains("1 / 1") || lower.contains("1/1") {
         return Some("1024x1024".into());
     }
 
     // Alias words only when the line is about size/aspect, or is a short settings ask.
+    // Word boundaries only — avoid "emphasize"/"information"/"aspects" false hits.
     let size_context = [
         "size",
         "aspect",
@@ -985,7 +991,7 @@ fn capture_size(lower: &str) -> Option<String> {
         "canvas",
     ]
     .iter()
-    .any(|k| lower.contains(k));
+    .any(|k| contains_word(lower, k));
     let short = lower.split_whitespace().count() <= 8;
     if !(size_context || short) {
         return None;
@@ -1002,17 +1008,27 @@ fn capture_size(lower: &str) -> Option<String> {
         ("portrait", "832x1216"),
         ("vertical", "832x1216"),
         ("landscape", "1216x832"),
-        ("widescreen", "1216x832"),
+        ("widescreen", "1344x768"),
         ("horizontal", "1216x832"),
         ("square", "1024x1024"),
     ];
     for (word, size) in ALIAS_WORDS {
         if contains_word(lower, word) {
-            // Bare "portrait" / "mobile" in a short scene still needs size context
-            // unless the whole line is basically the alias.
+            // Scene nouns (phone / portrait / …) need size context unless the
+            // whole short line is literally the alias ("phone", "landscape").
             if matches!(
                 *word,
-                "portrait" | "vertical" | "landscape" | "widescreen" | "horizontal" | "mobile"
+                "portrait"
+                    | "vertical"
+                    | "landscape"
+                    | "widescreen"
+                    | "horizontal"
+                    | "mobile"
+                    | "phone"
+                    | "iphone"
+                    | "cellphone"
+                    | "smartphone"
+                    | "square"
             ) && !size_context
                 && !(short && lower.trim() == *word)
             {
@@ -1024,7 +1040,7 @@ fn capture_size(lower: &str) -> Option<String> {
     None
 }
 
-fn contains_word(hay: &str, needle: &str) -> bool {
+pub(crate) fn contains_word(hay: &str, needle: &str) -> bool {
     if needle.contains(' ') {
         return hay.contains(needle);
     }
@@ -1157,8 +1173,12 @@ mod tests {
         assert_eq!(clean_size("768x1344").as_deref(), Some("768x1344"));
         assert_eq!(clean_size("phone").as_deref(), Some("768x1344"));
         assert_eq!(clean_size("9:16").as_deref(), Some("768x1344"));
+        assert_eq!(clean_size("16:9").as_deref(), Some("1344x768"));
+        assert_eq!(clean_size("widescreen").as_deref(), Some("1344x768"));
+        assert_eq!(clean_size("landscape").as_deref(), Some("1216x832"));
         assert_eq!(clean_size("portrait").as_deref(), Some("832x1216"));
         assert_eq!(clean_size("square").as_deref(), Some("1024x1024"));
+        assert_eq!(clean_size("768 × 1344").as_deref(), Some("768x1344"));
         assert_eq!(clean_size("not-a-size"), None);
     }
 
@@ -1171,12 +1191,28 @@ mod tests {
         let ratio = patch_from_message("make it 9:16");
         assert_eq!(ratio.size.as_deref(), Some("768x1344"));
 
+        let wide = patch_from_message("make it 16:9");
+        assert_eq!(wide.size.as_deref(), Some("1344x768"));
+
         let wh = patch_from_message("set size to 768x1344");
         assert_eq!(wh.size.as_deref(), Some("768x1344"));
+
+        let spaced = patch_from_message("set size to 768 × 1344");
+        assert_eq!(spaced.size.as_deref(), Some("768x1344"));
+        assert!(settings_command_only("set size to 768 × 1344"));
 
         // Scene "portrait of …" must not silently resize.
         let scene = patch_from_message("portrait of a scientist in a lab coat");
         assert!(scene.size.is_none());
+
+        // Short scene mentioning a phone must not silently resize or swallow prompt.
+        let phone_scene = patch_from_message("a phone on a wooden desk");
+        assert!(phone_scene.size.is_none());
+        assert!(!settings_command_only("a phone on a wooden desk"));
+
+        // Substring false positives must not count as size context.
+        let false_ctx = patch_from_message("emphasize landscape aspects of information");
+        assert!(false_ctx.size.is_none());
     }
 
     #[test]

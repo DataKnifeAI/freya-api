@@ -1221,18 +1221,19 @@ fn default_pending_topics(message: &str) -> Vec<String> {
         pending.push("mood".into());
     }
     // Size / aspect asks should surface a size chip instead of being ignored.
-    if lower.contains("phone")
-        || lower.contains("iphone")
+    // Word boundaries only — "headphones" / "aspects" must not open a size interview.
+    if genmeta::contains_word(&lower, "phone")
+        || genmeta::contains_word(&lower, "iphone")
         || lower.contains("9:16")
         || lower.contains("16:9")
-        || lower.contains("aspect")
-        || lower.contains("wallpaper")
-        || (lower.contains("size")
-            && (lower.contains("portrait")
-                || lower.contains("landscape")
-                || lower.contains("square")
-                || lower.contains("format")
-                || lower.contains("resolution")))
+        || genmeta::contains_word(&lower, "aspect")
+        || genmeta::contains_word(&lower, "wallpaper")
+        || (genmeta::contains_word(&lower, "size")
+            && (genmeta::contains_word(&lower, "portrait")
+                || genmeta::contains_word(&lower, "landscape")
+                || genmeta::contains_word(&lower, "square")
+                || genmeta::contains_word(&lower, "format")
+                || genmeta::contains_word(&lower, "resolution")))
     {
         pending.push("size".into());
     }
@@ -1782,6 +1783,16 @@ mod tests {
         assert_eq!(phone["id"], "phone");
         assert_eq!(phone["value"], "768x1344");
         assert!(phone["label"].as_str().unwrap().contains("Phone"));
+    }
+
+    #[test]
+    fn size_pending_uses_word_boundaries() {
+        let phone = default_pending_topics("use phone size");
+        assert!(phone.iter().any(|t| t == "size"));
+        let headphones = default_pending_topics("draw cute headphones on a shelf");
+        assert!(!headphones.iter().any(|t| t == "size"));
+        let aspects = default_pending_topics("cover several aspects of the scene");
+        assert!(!aspects.iter().any(|t| t == "size"));
     }
 
     #[test]
