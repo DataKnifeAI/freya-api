@@ -4897,6 +4897,13 @@ async fn chat_run(
 
     let answered_before_patch = draft.interview.answered.clone();
     let pending_before_patch = draft.interview.pending.clone();
+    let explicit_topic = req
+        .answered_topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::draft::normalize_topic_key(s))
+        .filter(|s| !s.is_empty());
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
     }
@@ -4908,9 +4915,10 @@ async fn chat_run(
             .any(|b| crate::draft::normalize_topic_key(b) == key)
     });
     // Model sometimes drops the current pending topic without adding it to answered.
-    // Treat that as handled and promote it into answered so freeform does not mark
-    // the *next* sibling (which would skip that question).
-    // Pending-only reorders/rewrites that keep the prior first topic do not count.
+    // Freeform-only: promote that dropped first topic so we do not mark the next sibling.
+    // When a Workspace chip sends answeredTopic, never promote a *different* dropped
+    // first topic (that would complete the wrong question); restore it to pending instead.
+    // Pending-only reorders that keep the prior first topic do not count.
     let first_before = pending_before_patch
         .first()
         .map(|t| crate::draft::normalize_topic_key(t))
@@ -4922,21 +4930,35 @@ async fn chat_run(
             .iter()
             .any(|p| crate::draft::normalize_topic_key(p) == *key)
     });
+    let mut freeform_pending_drop = false;
     if first_pending_dropped {
-        if let Some(key) = first_before.as_deref() {
-            crate::draft::mark_topic_answered(&mut draft, key);
+        if let Some(key) = first_before.clone() {
+            match explicit_topic.as_deref() {
+                None => {
+                    crate::draft::mark_topic_answered(&mut draft, &key);
+                    freeform_pending_drop = true;
+                }
+                Some(answered) if answered == key => {
+                    crate::draft::mark_topic_answered(&mut draft, &key);
+                }
+                Some(_) => {
+                    // Chip answered a sibling; put the unrelated dropped topic back.
+                    if !draft
+                        .interview
+                        .pending
+                        .iter()
+                        .any(|p| crate::draft::normalize_topic_key(p) == key)
+                    {
+                        draft.interview.pending.insert(0, key);
+                    }
+                }
+            }
         }
     }
-    let patch_handled_answer = patch_recorded_answer || first_pending_dropped;
-    let explicit_topic = req
-        .answered_topic
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let patch_handled_answer = patch_recorded_answer || freeform_pending_drop;
     // Fast-paths already applied once; skip a second pass that would double-append deltas.
-    // When draftPatch handled the answer (answered entry or dropped first pending) or a
-    // Workspace chip sent answeredTopic, do not also pop the new pending[0].
+    // When draftPatch handled the freeform answer or a Workspace chip sent answeredTopic,
+    // do not also pop the new pending[0].
     if !draft_applied {
         let advance_pending = explicit_topic.is_none() && !patch_handled_answer;
         draft = crate::draft::apply_message_with(
@@ -9654,6 +9676,62 @@ mod route_footer_tests {
             "framing must stay pending — freeform must not consume the sibling"
         );
         assert!(!next.interview.answered.iter().any(|t| t == "framing"));
+    }
+
+    #[test]
+    fn chip_sibling_does_not_promote_unrelated_dropped_first_pending() {
+        use crate::draft::{
+            apply_message_with, mark_topic_answered, merge_patch, DraftInterview, Flow,
+            GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending_before = base.interview.pending.clone();
+        // Chip answered framing; model rewrite dropped mood from pending by mistake.
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "interview": {
+                    "answered": ["subject"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let answered_topic = "framing".to_string();
+        assert_ne!(first_before, answered_topic);
+        assert!(!patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before));
+        // chat_run restores unrelated dropped first instead of marking it answered.
+        patched.interview.pending.insert(0, first_before.clone());
+        mark_topic_answered(&mut patched, &answered_topic);
+        let next = apply_message_with(&patched, "Close-up", Flow::Interview, false);
+        assert!(
+            next.interview.answered.iter().any(|t| t == "framing"),
+            "chip topic must be answered"
+        );
+        assert!(
+            !next.interview.answered.iter().any(|t| t == "mood"),
+            "unrelated dropped first topic must not be auto-completed"
+        );
+        assert!(
+            next.interview.pending.iter().any(|t| t == "mood"),
+            "mood must remain open after restore"
+        );
     }
 
     #[test]
