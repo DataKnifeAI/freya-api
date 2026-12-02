@@ -39,7 +39,7 @@ publish:
     name: moby/buildkit:rootless
     entrypoint: [""]
   tags:
-    - klaus
+    - kubernetes
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   before_script: *harbor-auth
@@ -65,7 +65,7 @@ retag:
     name: gcr.io/go-containerregistry/crane:debug
     entrypoint: [""]
   tags:
-    - klaus
+    - kubernetes
   rules:
     - if: $CI_COMMIT_TAG
   before_script: *harbor-auth
@@ -83,7 +83,7 @@ release:
   stage: release
   image: registry.gitlab.com/gitlab-org/cli:latest
   tags:
-    - klaus
+    - kubernetes
   needs:
     - publish
   rules:
@@ -101,7 +101,7 @@ deploy:
   stage: deploy
   image: alpine/k8s:1.31.5
   tags:
-    - klaus
+    - kubernetes
   needs:
     - retag
   rules:
