@@ -169,6 +169,16 @@ impl GenerateDraft {
         self.status == "ready" && self.interview.pending.is_empty()
     }
 
+    /// Scene assembled enough for Auto/YOLO continue even when the model left
+    /// `status: "interviewing"` with an empty pending list (common dead-stop).
+    /// Post-generate `idle` stays false so we do not re-fire on chatter.
+    pub fn is_auto_continue_ready(&self) -> bool {
+        if !self.has_scene() || !self.interview.pending.is_empty() {
+            return false;
+        }
+        self.status == "ready" || self.status == "interviewing"
+    }
+
     /// Prior image exists; a bare ack must not re-render.
     pub fn has_last_artifact(&self) -> bool {
         self.last_artifact_id
@@ -1145,13 +1155,30 @@ pub fn mark_generated(
     out
 }
 
+/// Choose the diffusion prompt for a generate action.
+/// Prefer the assembled draft scene. Only fall back to the user message when it
+/// looks like a scene — never use pin/install/meta/complaint chatter as the prompt.
+pub fn prompt_for_generate(draft: &GenerateDraft, message: &str) -> String {
+    let draft_prompt = draft.prompt.trim();
+    if !draft_prompt.is_empty() {
+        return draft_prompt.to_string();
+    }
+    let msg = message.trim();
+    if msg.is_empty() {
+        return String::new();
+    }
+    if looks_like_asset_tool_intent(msg) || router::message_is_chat_not_media(msg) {
+        return String::new();
+    }
+    if ready_syntax(msg) || looks_like_scene_brief(msg) || msg.split_whitespace().count() >= 8 {
+        return msg.to_string();
+    }
+    String::new()
+}
+
 /// Build generate_image / generate_video / run_session args from draft + message.
 pub fn draft_to_generate_args(draft: &GenerateDraft, message: &str) -> (String, Value) {
-    let prompt = if draft.prompt.trim().is_empty() {
-        message.trim().to_string()
-    } else {
-        draft.prompt.trim().to_string()
-    };
+    let prompt = prompt_for_generate(draft, message);
     let modality = draft.modality.as_str();
     let mut args = json!({
         "prompt": prompt,
@@ -1593,5 +1620,49 @@ mod tests {
         assert!(qs[0]["allowCustom"].as_bool().unwrap());
         assert!(resolve_interview_questions(None, &d, Flow::Generate, false).is_empty());
         assert!(resolve_interview_questions(None, &d, Flow::Interview, true).is_empty());
+    }
+
+    #[test]
+    fn auto_continue_ready_accepts_interviewing_with_empty_pending() {
+        let mut d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example character standing in a quiet kitchen at dusk".into(),
+            interview: DraftInterview {
+                pending: vec![],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(d.is_auto_continue_ready());
+        assert!(!d.is_ready_status());
+        d.status = "idle".into();
+        d.last_artifact_id = Some("example-artifact".into());
+        assert!(
+            !d.is_auto_continue_ready(),
+            "post-generate idle must not auto-continue"
+        );
+        d.status = "ready".into();
+        d.last_artifact_id = None;
+        assert!(d.is_auto_continue_ready());
+    }
+
+    #[test]
+    fn prompt_for_generate_skips_meta_and_tool_chatter() {
+        let mut d = GenerateDraft::default();
+        assert!(prompt_for_generate(&d, "I don't see the LoRA being used").is_empty());
+        assert!(prompt_for_generate(&d, "pin the installed example-lora for this session").is_empty());
+        assert!(
+            prompt_for_generate(
+                &d,
+                "example character sitting by a window with soft morning light"
+            )
+            .contains("example character")
+        );
+        d.prompt = "assembled example scene with warm lamp light".into();
+        assert_eq!(
+            prompt_for_generate(&d, "I don't see the LoRA being used"),
+            "assembled example scene with warm lamp light"
+        );
     }
 }

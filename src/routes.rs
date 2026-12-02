@@ -4308,10 +4308,11 @@ async fn chat_run(
     let mut hist_blob = if req.messages.is_empty() {
         String::new()
     } else {
+        // Wider window so long interviews keep the opening theme (not only recent meta talk).
         req.messages
             .iter()
             .rev()
-            .take(8)
+            .take(24)
             .rev()
             .map(|m| format!("{}: {}", m.role, m.content))
             .collect::<Vec<_>>()
@@ -4422,6 +4423,23 @@ async fn chat_run(
     // Session generate draft (interview / direct / iterate).
     let session_draft_value = req.session.as_ref().and_then(|s| s.get("draft"));
     let mut draft = crate::draft::GenerateDraft::from_value(session_draft_value);
+    // Soft-recover when the client lost draft persistence: seed prompt from session goal.
+    if draft.prompt.trim().is_empty() {
+        if let Some(goal) = req
+            .session
+            .as_ref()
+            .and_then(|s| s.get("goal"))
+            .and_then(|g| g.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !crate::draft::looks_like_asset_tool_intent(goal)
+                && !crate::router::message_is_chat_not_media(goal)
+            {
+                draft.prompt = goal.to_string();
+            }
+        }
+    }
     // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
@@ -4740,13 +4758,13 @@ async fn chat_run(
         planned.push(PlannedAction { action_type, args });
     }
 
-    // Auto / YOLO: draft-ready with a scene and no generate yet → continue into generate.
+    // Auto / YOLO: assembled scene with nothing pending and no generate yet → continue.
+    // Accepts status "interviewing" with empty pending (model dead-stop "shall I?").
     // Plan still pauses (UI Generate / Confirm). Bare post-image acks, pin/install, and
     // pure guidance ("which LoRA?") stay quiet — freya-web continue remains a safety net.
     if !req.confirm
         && matches!(mode.as_str(), "auto" | "yolo")
-        && draft.is_ready_status()
-        && draft.has_scene()
+        && draft.is_auto_continue_ready()
         && !bare_ack_after_image
         && !crate::draft::looks_like_asset_tool_intent(&req.message)
         && !planned.iter().any(|a| {
@@ -4759,13 +4777,25 @@ async fn chat_run(
             || crate::draft::wants_generate_anyway(&req.message)
             || crate::draft::is_ready_confirm(&req.message))
     {
-        flow = crate::draft::Flow::Generate;
-        draft.status = "ready".into();
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
-        stamp_gen_args(&mut args, &req.message);
-        planned.push(PlannedAction { action_type, args });
-        if reply.trim().is_empty() || reply.contains("Happy to talk") {
-            reply = "On it — I’ll make that image for you.".into();
+        let prompt_ok = args
+            .get("prompt")
+            .or_else(|| args.get("goal"))
+            .and_then(|p| p.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if prompt_ok {
+            flow = crate::draft::Flow::Generate;
+            draft.status = "ready".into();
+            stamp_gen_args(&mut args, &req.message);
+            planned.push(PlannedAction { action_type, args });
+            if reply.trim().is_empty()
+                || reply.contains("Happy to talk")
+                || reply.to_ascii_lowercase().contains("shall i")
+            {
+                reply = "On it — I’ll make that image for you.".into();
+            }
         }
     }
 
@@ -4792,16 +4822,25 @@ async fn chat_run(
             || (draft.is_ready_status() && crate::draft::is_ready_confirm(&req.message)))
         && !crate::router::message_is_chat_not_media(&req.message)
     {
-        draft.status = "ready".into();
         let (action_type, mut args) = crate::draft::draft_to_generate_args(&draft, &req.message);
-        stamp_gen_args(&mut args, &req.message);
-        planned.push(PlannedAction { action_type, args });
-        if reply.trim().is_empty() || reply.contains("Happy to talk") {
-            reply = if flow == crate::draft::Flow::Iterate {
-                "Updating from the last draft and generating.".into()
-            } else {
-                "On it — I’ll make that image for you.".into()
-            };
+        let prompt_ok = args
+            .get("prompt")
+            .or_else(|| args.get("goal"))
+            .and_then(|p| p.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if prompt_ok {
+            draft.status = "ready".into();
+            stamp_gen_args(&mut args, &req.message);
+            planned.push(PlannedAction { action_type, args });
+            if reply.trim().is_empty() || reply.contains("Happy to talk") {
+                reply = if flow == crate::draft::Flow::Iterate {
+                    "Updating from the last draft and generating.".into()
+                } else {
+                    "On it — I’ll make that image for you.".into()
+                };
+            }
         }
     }
     // Local + uncensored / Show NSFW: a refusal or empty tool prompt is not a
