@@ -73,6 +73,47 @@ pub struct UserWorkspace {
     pub automation_mode: String,
     #[serde(default)]
     pub generate_backend: String,
+    /// Server-owned optimistic concurrency token. Clients echo via `If-Match` / ETag.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Result of a conditional workspace save.
+#[derive(Debug)]
+pub enum WorkspaceSaveError {
+    /// `If-Match` did not match the persisted revision.
+    Conflict {
+        current_revision: u64,
+    },
+    Other(anyhow::Error),
+}
+
+/// Format a strong ETag for a workspace revision (`"12"`).
+pub fn workspace_etag(revision: u64) -> String {
+    format!("\"{revision}\"")
+}
+
+/// Parse `If-Match` / ETag values like `"12"`, `W/"12"`, or bare `12`.
+/// `Ok(None)` means `*` (any current revision). `Err(())` means the token is invalid.
+pub fn parse_workspace_if_match(raw: &str) -> Result<Option<u64>, ()> {
+    let token = raw.split(',').next().unwrap_or(raw).trim();
+    if token.is_empty() {
+        return Err(());
+    }
+    if token == "*" {
+        return Ok(None);
+    }
+    let trimmed = token
+        .strip_prefix("W/")
+        .or_else(|| token.strip_prefix("w/"))
+        .unwrap_or(token)
+        .trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    inner.parse::<u64>().map(Some).map_err(|_| ())
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +161,8 @@ pub struct UserStore {
     root: PathBuf,
     users: RwLock<UsersFile>,
     sessions: RwLock<SessionsFile>,
+    /// Serializes read-modify-write for per-user workspace blobs (multi-device PUT safety).
+    workspace_lock: tokio::sync::Mutex<()>,
 }
 
 impl UserStore {
@@ -131,6 +174,7 @@ impl UserStore {
             root,
             users: RwLock::new(users),
             sessions: RwLock::new(sessions),
+            workspace_lock: tokio::sync::Mutex::new(()),
         };
         store.ensure_bootstrap_admins().await?;
         Ok(store)
@@ -287,6 +331,11 @@ impl UserStore {
     }
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
+        let _guard = self.workspace_lock.lock().await;
+        self.load_workspace_unlocked(username).await
+    }
+
+    async fn load_workspace_unlocked(&self, username: &str) -> UserWorkspace {
         let path = self.workspace_path(username);
         match tokio::fs::read(&path).await {
             Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
@@ -294,14 +343,45 @@ impl UserStore {
         }
     }
 
-    pub async fn save_workspace(&self, username: &str, ws: &UserWorkspace) -> anyhow::Result<()> {
+    /// Persist workspace. When `if_match` is `Some`, enforce optimistic concurrency against
+    /// the current revision (`If-Match: "*"` skips the revision check). Omitting `if_match`
+    /// keeps last-write-wins for older clients; revision still increments.
+    pub async fn save_workspace(
+        &self,
+        username: &str,
+        ws: &UserWorkspace,
+        if_match: Option<&str>,
+    ) -> Result<UserWorkspace, WorkspaceSaveError> {
+        let _guard = self.workspace_lock.lock().await;
+        let current = self.load_workspace_unlocked(username).await;
+
+        if let Some(raw) = if_match {
+            match parse_workspace_if_match(raw) {
+                Ok(None) => {}
+                Ok(Some(expected)) if expected == current.revision => {}
+                Ok(Some(_)) | Err(()) => {
+                    return Err(WorkspaceSaveError::Conflict {
+                        current_revision: current.revision,
+                    });
+                }
+            }
+        }
+
+        let mut next = ws.clone();
+        next.revision = current.revision.saturating_add(1);
+
         let path = self.workspace_path(username);
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| WorkspaceSaveError::Other(e.into()))?;
         }
-        let raw = serde_json::to_vec_pretty(ws)?;
-        tokio::fs::write(path, raw).await?;
-        Ok(())
+        let raw =
+            serde_json::to_vec_pretty(&next).map_err(|e| WorkspaceSaveError::Other(e.into()))?;
+        tokio::fs::write(path, raw)
+            .await
+            .map_err(|e| WorkspaceSaveError::Other(e.into()))?;
+        Ok(next)
     }
 
     fn workspace_path(&self, username: &str) -> PathBuf {
@@ -361,4 +441,109 @@ pub fn default_users_dir(secrets_file: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("users")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn example_workspace(active: &str) -> UserWorkspace {
+        UserWorkspace {
+            active_session_id: active.into(),
+            sessions: json!([
+                {
+                    "id": "example-session-a",
+                    "title": "example-title",
+                    "updatedAt": "2026-01-01T00:00:00.000Z"
+                }
+            ]),
+            favorites: vec![json!({"id": "example-fav-1"})],
+            ..UserWorkspace::default()
+        }
+    }
+
+    #[test]
+    fn parse_if_match_accepts_quoted_weak_and_star() {
+        assert_eq!(parse_workspace_if_match("\"3\"").unwrap(), Some(3));
+        assert_eq!(parse_workspace_if_match("W/\"7\"").unwrap(), Some(7));
+        assert_eq!(parse_workspace_if_match("w/\"7\"").unwrap(), Some(7));
+        assert_eq!(parse_workspace_if_match("9").unwrap(), Some(9));
+        assert_eq!(parse_workspace_if_match("*").unwrap(), None);
+        assert!(parse_workspace_if_match("not-a-rev").is_err());
+        assert_eq!(workspace_etag(4), "\"4\"");
+    }
+
+    #[tokio::test]
+    async fn workspace_save_increments_revision_and_enforces_if_match() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+
+        let first = store
+            .save_workspace(user, &example_workspace("example-session-a"), None)
+            .await
+            .expect("unconditional first save");
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.active_session_id, "example-session-a");
+
+        let loaded = store.load_workspace(user).await;
+        assert_eq!(loaded.revision, 1);
+
+        let conflict = store
+            .save_workspace(user, &example_workspace("example-session-b"), Some("\"0\""))
+            .await;
+        match conflict {
+            Err(WorkspaceSaveError::Conflict { current_revision }) => {
+                assert_eq!(current_revision, 1);
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+
+        let second = store
+            .save_workspace(user, &example_workspace("example-session-b"), Some("\"1\""))
+            .await
+            .expect("matching If-Match");
+        assert_eq!(second.revision, 2);
+        assert_eq!(second.active_session_id, "example-session-b");
+
+        let star = store
+            .save_workspace(user, &example_workspace("example-session-c"), Some("*"))
+            .await
+            .expect("If-Match star");
+        assert_eq!(star.revision, 3);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_legacy_put_without_if_match_still_last_write_wins() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-lww-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+
+        let a = store
+            .save_workspace(user, &example_workspace("example-session-a"), None)
+            .await
+            .expect("save a");
+        assert_eq!(a.revision, 1);
+
+        let b = store
+            .save_workspace(user, &example_workspace("example-session-b"), None)
+            .await
+            .expect("legacy LWW save");
+        assert_eq!(b.revision, 2);
+        assert_eq!(
+            store.load_workspace(user).await.active_session_id,
+            "example-session-b"
+        );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
 }

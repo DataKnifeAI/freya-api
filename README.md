@@ -45,7 +45,7 @@ Protected when `FREYA_API_TOKEN` or admin password is set (Bearer / session / Ba
 | Models & styles | `GET /v1/models`, `/v1/styles`, `/v1/route-defaults`, `/v1/base-models` |
 | Civitai | search / lookup / images / media / models / install / jobs |
 | Settings | `GET/PUT /v1/settings`, `/v1/studio`, `/v1/generation-meta…` |
-| Auth admin | token rotate, me, logout, workspace, admin users |
+| Auth admin | token rotate, me, logout, workspace (ETag / `If-Match` revision), admin users |
 | Worker proxy | `/v1/worker/stats|start|stop|…`, assets, base-model |
 | Metrics | `GET /v1/metrics/openrouter` |
 

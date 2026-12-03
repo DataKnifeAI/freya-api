@@ -8346,21 +8346,53 @@ pub async fn auth_logout(
 pub async fn workspace_get(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<crate::users::AuthUser>,
-) -> Json<crate::users::UserWorkspace> {
-    Json(state.users.load_workspace(&user.username).await)
+) -> impl IntoResponse {
+    let ws = state.users.load_workspace(&user.username).await;
+    let etag = crate::users::workspace_etag(ws.revision);
+    (
+        [
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Json(ws),
+    )
 }
 
 pub async fn workspace_put(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<crate::users::AuthUser>,
+    headers: axum::http::HeaderMap,
     Json(ws): Json<crate::users::UserWorkspace>,
-) -> ApiResult<Json<Value>> {
-    state
+) -> ApiResult<Response> {
+    let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
+    let saved = state
         .users
-        .save_workspace(&user.username, &ws)
+        .save_workspace(&user.username, &ws, if_match)
         .await
-        .map_err(|e| ApiError::Msg(e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "persisted": true })))
+        .map_err(|e| match e {
+            crate::users::WorkspaceSaveError::Conflict { current_revision } => {
+                ApiError::PreconditionFailed {
+                    message: "Workspace revision conflict — reload GET /v1/me/workspace and retry"
+                        .into(),
+                    revision: current_revision,
+                }
+            }
+            crate::users::WorkspaceSaveError::Other(err) => ApiError::Msg(err.to_string()),
+        })?;
+    let etag = crate::users::workspace_etag(saved.revision);
+    let body = Json(json!({
+        "ok": true,
+        "persisted": true,
+        "revision": saved.revision,
+    }));
+    Ok((
+        [
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 fn require_admin(user: &crate::users::AuthUser) -> ApiResult<()> {
@@ -8867,6 +8899,13 @@ pub enum ApiError {
     Unavailable(String),
     NotFound,
     NoWorker,
+    /// Stale workspace `If-Match` / revision (multi-device optimistic concurrency).
+    PreconditionFailed {
+        message: String,
+        revision: u64,
+    },
+    /// Reserved for non-precondition workspace conflicts; clients should reload like 412.
+    Conflict(String),
     /// Civitai model/version is gone — UI shows a red `!` for that dependency.
     CivitaiMissing {
         message: String,
@@ -8880,6 +8919,8 @@ impl ApiError {
         match self {
             ApiError::Msg(m) => m.clone(),
             ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m.clone(),
+            ApiError::Conflict(m) => m.clone(),
+            ApiError::PreconditionFailed { message, .. } => message.clone(),
             ApiError::NoWorker => "No diffusion worker configured".into(),
             ApiError::NotFound => "not found".into(),
             ApiError::CivitaiMissing { message, .. } => message.clone(),
@@ -8890,6 +8931,8 @@ impl ApiError {
         match self {
             ApiError::Msg(m) => m,
             ApiError::Unauthorized(m) | ApiError::Unavailable(m) => m,
+            ApiError::Conflict(m) => m,
+            ApiError::PreconditionFailed { message, .. } => message,
             ApiError::NoWorker => "No diffusion worker configured".into(),
             ApiError::NotFound => "not found".into(),
             ApiError::CivitaiMissing { message, .. } => message,
@@ -8951,6 +8994,23 @@ impl IntoResponse for ApiError {
                 }
                 (StatusCode::NOT_FOUND, Json(body)).into_response()
             }
+            ApiError::PreconditionFailed { message, revision } => (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({
+                    "error": message,
+                    "code": "workspace_revision_conflict",
+                    "revision": revision,
+                })),
+            )
+                .into_response(),
+            ApiError::Conflict(message) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": message,
+                    "code": "workspace_conflict",
+                })),
+            )
+                .into_response(),
             other => {
                 let (code, msg) = match other {
                     ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
@@ -8962,7 +9022,9 @@ impl IntoResponse for ApiError {
                     ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
                     ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
                     ApiError::Msg(m) => (StatusCode::BAD_REQUEST, m),
-                    ApiError::CivitaiMissing { .. } => unreachable!(),
+                    ApiError::CivitaiMissing { .. }
+                    | ApiError::PreconditionFailed { .. }
+                    | ApiError::Conflict(_) => unreachable!(),
                 };
                 (code, Json(json!({ "error": msg }))).into_response()
             }
@@ -8975,6 +9037,22 @@ mod route_footer_tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn workspace_precondition_failed_is_412_with_revision() {
+        let resp = ApiError::PreconditionFailed {
+            message: "example conflict".into(),
+            revision: 4,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[test]
+    fn workspace_conflict_is_409() {
+        let resp = ApiError::Conflict("example conflict".into()).into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
 
     #[test]
     fn planned_gen_has_prompt_rejects_empty() {
