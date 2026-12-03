@@ -101,8 +101,31 @@ impl std::fmt::Display for WorkspaceSaveError {
 
 #[derive(Debug)]
 enum LoadWorkspaceError {
-    Decode(serde_json::Error),
+    Decode {
+        err: serde_json::Error,
+        raw: Vec<u8>,
+    },
     Io(std::io::Error),
+}
+
+/// Best-effort `"revision": N` scrape from a corrupt workspace blob.
+fn scrape_revision_hint(raw: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let key = "\"revision\"";
+    let idx = text.find(key)?;
+    let after = text[idx + key.len()..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Base revision for a heal overwrite so previously issued tokens are not reused.
+fn heal_revision_base(raw: &[u8]) -> u64 {
+    scrape_revision_hint(raw).unwrap_or_else(|| chrono::Utc::now().timestamp().max(1) as u64)
 }
 
 /// Format a strong ETag for a workspace revision (`"12"`).
@@ -362,7 +385,10 @@ impl UserStore {
     ) -> Result<UserWorkspace, LoadWorkspaceError> {
         let path = self.workspace_path(username);
         match tokio::fs::read(&path).await {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(LoadWorkspaceError::Decode),
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(ws) => Ok(ws),
+                Err(err) => Err(LoadWorkspaceError::Decode { err, raw }),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserWorkspace::default()),
             Err(e) => Err(LoadWorkspaceError::Io(e)),
         }
@@ -390,15 +416,22 @@ impl UserStore {
         let _guard = self.workspace_lock.lock().await;
         let current = match self.try_load_workspace_unlocked(username).await {
             Ok(ws) => ws,
-            Err(LoadWorkspaceError::Decode(err)) if Self::if_match_allows_heal(if_match) => {
+            Err(LoadWorkspaceError::Decode { err, raw })
+                if Self::if_match_allows_heal(if_match) =>
+            {
+                let base = heal_revision_base(&raw);
                 tracing::warn!(
                     username = %normalize_username(username),
                     error = %err,
+                    heal_base = base,
                     "healing corrupt workspace via unconditional/wildcard PUT"
                 );
-                UserWorkspace::default()
+                UserWorkspace {
+                    revision: base,
+                    ..UserWorkspace::default()
+                }
             }
-            Err(LoadWorkspaceError::Decode(err)) => {
+            Err(LoadWorkspaceError::Decode { err, .. }) => {
                 return Err(WorkspaceSaveError::Other(anyhow::anyhow!(
                     "workspace decode: {err}"
                 )));
@@ -617,9 +650,13 @@ mod tests {
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
             .expect("mkdir");
-        tokio::fs::write(&path, b"{not-json")
-            .await
-            .expect("write corrupt");
+        // Corrupt but still contains a prior revision hint so heal must advance past it.
+        tokio::fs::write(
+            &path,
+            br#"{"revision": 7, "sessions": [not-json"#,
+        )
+        .await
+        .expect("write corrupt");
 
         let err = store
             .save_workspace(user, &example_workspace("example-session-a"), Some("\"0\""))
@@ -633,10 +670,32 @@ mod tests {
             .save_workspace(user, &example_workspace("example-session-a"), None)
             .await
             .expect("legacy PUT heals corrupt workspace");
-        assert_eq!(healed.revision, 1);
-        assert_eq!(store.load_workspace(user).await.revision, 1);
+        assert_eq!(healed.revision, 8, "heal must not reuse revision 1..=7");
+        assert_eq!(store.load_workspace(user).await.revision, 8);
+
+        let stale = store
+            .save_workspace(user, &example_workspace("example-session-b"), Some("\"7\""))
+            .await;
+        assert!(
+            matches!(
+                stale,
+                Err(WorkspaceSaveError::Conflict {
+                    current_revision: 8
+                })
+            ),
+            "pre-heal token must not match post-heal revision, got {stale:?}"
+        );
 
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn scrape_revision_hint_reads_embedded_token() {
+        assert_eq!(
+            scrape_revision_hint(br#"{"revision": 12, "sessions":"#,),
+            Some(12)
+        );
+        assert_eq!(scrape_revision_hint(b"{not-json"), None);
     }
 
     #[test]
