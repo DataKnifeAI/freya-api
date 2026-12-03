@@ -1056,16 +1056,15 @@ pub fn apply_message_with(
     let patch = genmeta::patch_from_message(msg);
     apply_gen_patch(&mut out.meta, &patch);
     // Typed size answers (including settings-only "768 × 1344") should complete a
-    // pending size interview topic even when the client omits answeredTopic and
-    // looks_like_delta skips the append-and-advance branch.
-    if patch.size.is_some()
-        && out
-            .interview
-            .pending
-            .iter()
-            .any(|t| normalize_topic_key(t) == "size")
-    {
-        mark_topic_answered(&mut out, "size");
+    // pending size/aspect/format interview topic even when the client omits
+    // answeredTopic and looks_like_delta skips the append-and-advance branch.
+    let size_topic = out.interview.pending.iter().find_map(|t| {
+        let key = normalize_topic_key(t);
+        matches!(key.as_str(), "size" | "aspect" | "format").then_some(key)
+    });
+    let size_completed = patch.size.is_some() && size_topic.is_some();
+    if let Some(topic) = size_topic.filter(|_| size_completed) {
+        mark_topic_answered(&mut out, &topic);
     }
 
     match flow {
@@ -1107,8 +1106,9 @@ pub fn apply_message_with(
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
                 // Short freeform answers advance the first open topic — unless the caller
-                // already recorded the answered topic (chip / draftPatch) this turn.
-                if advance_pending && !out.interview.pending.is_empty() {
+                // already recorded the answered topic (chip / draftPatch) this turn,
+                // or a typed size answer already completed size/aspect/format.
+                if advance_pending && !size_completed && !out.interview.pending.is_empty() {
                     let topic = out.interview.pending[0].clone();
                     mark_topic_answered(&mut out, &topic);
                 } else if out.interview.pending.is_empty() && !out.has_scene() {
@@ -1823,6 +1823,26 @@ mod tests {
         assert!(!out.interview.pending.iter().any(|t| t == "size"));
         assert!(out.interview.answered.iter().any(|t| t == "size"));
         assert!(out.interview.pending.iter().any(|t| t == "mood"));
+    }
+
+    #[test]
+    fn typed_size_answer_clears_aspect_topic_without_eating_mood() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject in a quiet room".into(),
+            interview: DraftInterview {
+                pending: vec!["aspect".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = apply_message(&d, "768 × 1344 pixels", Flow::Interview);
+        assert_eq!(out.meta.size.as_deref(), Some("768x1344"));
+        assert!(!out.interview.pending.iter().any(|t| t == "aspect"));
+        assert!(out.interview.answered.iter().any(|t| t == "aspect"));
+        // Size answer must not also consume the next interview topic.
+        assert!(out.interview.pending.iter().any(|t| t == "mood"));
+        assert!(!out.interview.answered.iter().any(|t| t == "mood"));
     }
 
     #[test]
