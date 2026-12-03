@@ -881,10 +881,14 @@ fn is_chat_image_model(model: &str) -> bool {
 }
 
 fn size_to_aspect(size: &str) -> Option<&'static str> {
-    match size {
+    let s = size.trim().to_ascii_lowercase();
+    match s.as_str() {
         "1024x1024" | "1:1" => Some("1:1"),
-        "1024x576" | "16:9" => Some("16:9"),
-        "576x1024" | "9:16" => Some("9:16"),
+        // True 16:9 / 9:16 presets only. SDXL portrait/landscape chips
+        // (832x1216 / 1216x832 ≈ 2:3 / 3:2) fall through so the caller keeps size.
+        "1024x576" | "1344x768" | "16:9" => Some("16:9"),
+        "576x1024" | "768x1344" | "768x1280" | "720x1280" | "1080x1920" | "9:16" => Some("9:16"),
+        // Unknown or non-matching WxH: return None so the caller keeps original size.
         _ => None,
     }
 }
@@ -1768,5 +1772,17 @@ mod tests {
         let all = fallback_models();
         let zdr = filter_fallback_image(&all, true);
         assert!(zdr.iter().all(|m| m.id.starts_with("google/")));
+    }
+
+    #[test]
+    fn size_to_aspect_keeps_known_presets_and_skips_unknown() {
+        assert_eq!(size_to_aspect("768x1344"), Some("9:16"));
+        assert_eq!(size_to_aspect("1344x768"), Some("16:9"));
+        assert_eq!(size_to_aspect("1024x1024"), Some("1:1"));
+        // SDXL 3:2 / 2:3 chips and 4:3 must keep raw size — not collapse to 16:9/9:16.
+        assert_eq!(size_to_aspect("1216x832"), None);
+        assert_eq!(size_to_aspect("832x1216"), None);
+        assert_eq!(size_to_aspect("1024x768"), None);
+        assert_eq!(size_to_aspect("800x600"), None);
     }
 }

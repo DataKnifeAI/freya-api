@@ -7007,9 +7007,19 @@ async fn run_motion_generate(
 
 fn size_to_video_aspect(size: &str) -> Option<&'static str> {
     let s = size.to_ascii_lowercase();
-    if s.contains("1024x1792") || s.contains("9:16") || s.contains("576x1024") {
+    if s.contains("1024x1792")
+        || s.contains("768x1344")
+        || s.contains("832x1216")
+        || s.contains("576x1024")
+        || s.contains("9:16")
+    {
         Some("9:16")
-    } else if s.contains("1792x1024") || s.contains("16:9") || s.contains("1280x720") {
+    } else if s.contains("1792x1024")
+        || s.contains("1344x768")
+        || s.contains("1216x832")
+        || s.contains("1280x720")
+        || s.contains("16:9")
+    {
         Some("16:9")
     } else if s.contains("1024x1024") || s.contains("1:1") {
         Some("1:1")
