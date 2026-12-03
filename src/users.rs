@@ -88,6 +88,23 @@ pub enum WorkspaceSaveError {
     Other(anyhow::Error),
 }
 
+impl std::fmt::Display for WorkspaceSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict { current_revision } => {
+                write!(f, "workspace revision conflict (current {current_revision})")
+            }
+            Self::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LoadWorkspaceError {
+    Decode(serde_json::Error),
+    Io(std::io::Error),
+}
+
 /// Format a strong ETag for a workspace revision (`"12"`).
 pub fn workspace_etag(revision: u64) -> String {
     format!("\"{revision}\"")
@@ -338,23 +355,32 @@ impl UserStore {
             .unwrap_or_default()
     }
 
-    /// Load for conditional save: missing file → default; I/O or JSON errors → Other.
+    /// Load for conditional save: missing file → default; decode/I/O errors → Other.
     async fn try_load_workspace_unlocked(
         &self,
         username: &str,
-    ) -> Result<UserWorkspace, WorkspaceSaveError> {
+    ) -> Result<UserWorkspace, LoadWorkspaceError> {
         let path = self.workspace_path(username);
         match tokio::fs::read(&path).await {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|e| WorkspaceSaveError::Other(anyhow::anyhow!("workspace decode: {e}"))),
+            Ok(raw) => serde_json::from_slice(&raw).map_err(LoadWorkspaceError::Decode),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserWorkspace::default()),
-            Err(e) => Err(WorkspaceSaveError::Other(e.into())),
+            Err(e) => Err(LoadWorkspaceError::Io(e)),
+        }
+    }
+
+    fn if_match_allows_heal(if_match: Option<&str>) -> bool {
+        match if_match {
+            None => true,
+            Some(raw) => matches!(parse_workspace_if_match(raw), Ok(None)),
         }
     }
 
     /// Persist workspace. When `if_match` is `Some`, enforce optimistic concurrency against
     /// the current revision (`If-Match: "*"` skips the revision check). Omitting `if_match`
     /// keeps last-write-wins for older clients; revision still increments.
+    ///
+    /// Corrupt JSON: legacy (no `If-Match`) and `If-Match: *` may overwrite to heal;
+    /// a specific revision precondition fails closed. Hard I/O errors always fail.
     pub async fn save_workspace(
         &self,
         username: &str,
@@ -362,7 +388,25 @@ impl UserStore {
         if_match: Option<&str>,
     ) -> Result<UserWorkspace, WorkspaceSaveError> {
         let _guard = self.workspace_lock.lock().await;
-        let current = self.try_load_workspace_unlocked(username).await?;
+        let current = match self.try_load_workspace_unlocked(username).await {
+            Ok(ws) => ws,
+            Err(LoadWorkspaceError::Decode(err)) if Self::if_match_allows_heal(if_match) => {
+                tracing::warn!(
+                    username = %normalize_username(username),
+                    error = %err,
+                    "healing corrupt workspace via unconditional/wildcard PUT"
+                );
+                UserWorkspace::default()
+            }
+            Err(LoadWorkspaceError::Decode(err)) => {
+                return Err(WorkspaceSaveError::Other(anyhow::anyhow!(
+                    "workspace decode: {err}"
+                )));
+            }
+            Err(LoadWorkspaceError::Io(err)) => {
+                return Err(WorkspaceSaveError::Other(err.into()));
+            }
+        };
 
         if let Some(raw) = if_match {
             match parse_workspace_if_match(raw) {
@@ -562,7 +606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_save_rejects_corrupt_file_instead_of_revision_zero() {
+    async fn workspace_save_heals_corrupt_file_only_without_specific_if_match() {
         let root = std::env::temp_dir().join(format!(
             "freya-api-example-workspace-corrupt-{}",
             uuid::Uuid::new_v4()
@@ -582,8 +626,15 @@ mod tests {
             .await;
         assert!(
             matches!(err, Err(WorkspaceSaveError::Other(_))),
-            "corrupt file must not CAS as revision 0, got {err:?}"
+            "specific If-Match must not treat corrupt file as revision 0, got {err:?}"
         );
+
+        let healed = store
+            .save_workspace(user, &example_workspace("example-session-a"), None)
+            .await
+            .expect("legacy PUT heals corrupt workspace");
+        assert_eq!(healed.revision, 1);
+        assert_eq!(store.load_workspace(user).await.revision, 1);
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }
