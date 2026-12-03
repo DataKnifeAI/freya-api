@@ -888,25 +888,9 @@ fn size_to_aspect(size: &str) -> Option<&'static str> {
         "576x1024" | "768x1344" | "832x1216" | "768x1280" | "720x1280" | "1080x1920" | "9:16" => {
             Some("9:16")
         }
-        _ => {
-            // Infer from width/height when the exact preset is unknown.
-            let Some((a, b)) = s.split_once('x') else {
-                return None;
-            };
-            let (Ok(w), Ok(h)) = (a.parse::<u32>(), b.parse::<u32>()) else {
-                return None;
-            };
-            if w == 0 || h == 0 {
-                return None;
-            }
-            if w == h {
-                Some("1:1")
-            } else if h > w {
-                Some("9:16")
-            } else {
-                Some("16:9")
-            }
-        }
+        // Unknown WxH (e.g. 1024x768 / 4:3): return None so the caller keeps
+        // the original `size` instead of forcing a wrong 16:9 / 9:16 aspect.
+        _ => None,
     }
 }
 
@@ -1789,5 +1773,16 @@ mod tests {
         let all = fallback_models();
         let zdr = filter_fallback_image(&all, true);
         assert!(zdr.iter().all(|m| m.id.starts_with("google/")));
+    }
+
+    #[test]
+    fn size_to_aspect_keeps_known_presets_and_skips_unknown() {
+        assert_eq!(size_to_aspect("768x1344"), Some("9:16"));
+        assert_eq!(size_to_aspect("1344x768"), Some("16:9"));
+        assert_eq!(size_to_aspect("1216x832"), Some("16:9"));
+        assert_eq!(size_to_aspect("1024x1024"), Some("1:1"));
+        // 4:3 must not collapse to 16:9 — caller should keep original size.
+        assert_eq!(size_to_aspect("1024x768"), None);
+        assert_eq!(size_to_aspect("800x600"), None);
     }
 }

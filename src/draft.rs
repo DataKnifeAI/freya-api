@@ -1055,6 +1055,18 @@ pub fn apply_message_with(
 
     let patch = genmeta::patch_from_message(msg);
     apply_gen_patch(&mut out.meta, &patch);
+    // Typed size answers (including settings-only "768 × 1344") should complete a
+    // pending size interview topic even when the client omits answeredTopic and
+    // looks_like_delta skips the append-and-advance branch.
+    if patch.size.is_some()
+        && out
+            .interview
+            .pending
+            .iter()
+            .any(|t| normalize_topic_key(t) == "size")
+    {
+        mark_topic_answered(&mut out, "size");
+    }
 
     match flow {
         Flow::Interview => {
@@ -1793,6 +1805,24 @@ mod tests {
         assert!(!headphones.iter().any(|t| t == "size"));
         let aspects = default_pending_topics("cover several aspects of the scene");
         assert!(!aspects.iter().any(|t| t == "size"));
+    }
+
+    #[test]
+    fn typed_size_answer_clears_pending_size_topic() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject in a quiet room".into(),
+            interview: DraftInterview {
+                pending: vec!["size".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = apply_message(&d, "768 × 1344", Flow::Interview);
+        assert_eq!(out.meta.size.as_deref(), Some("768x1344"));
+        assert!(!out.interview.pending.iter().any(|t| t == "size"));
+        assert!(out.interview.answered.iter().any(|t| t == "size"));
+        assert!(out.interview.pending.iter().any(|t| t == "mood"));
     }
 
     #[test]

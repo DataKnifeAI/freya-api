@@ -555,12 +555,14 @@ pub fn wants_reuse(message: &str) -> bool {
 
 /// The message only names sampler / cfg / steps / seed / quantity / size, with no scene.
 pub fn settings_command_only(message: &str) -> bool {
-    if !patch_from_message(message).any() {
+    let patch = patch_from_message(message);
+    if !patch.any() {
         return false;
     }
     let mut m = message.to_ascii_lowercase();
     // Strip explicit WxH so leftover tokens can be judged as noise.
     m = strip_wh_tokens(&m);
+    // Always strip sampler / numeric settings phrasing.
     for phrase in [
         "clip skip",
         "cfg scale",
@@ -570,38 +572,47 @@ pub fn settings_command_only(message: &str) -> bool {
         "seed",
         "images",
         "quantity",
-        "phone wallpaper",
-        "mobile wallpaper",
         "dpm++ 2m karras",
         "dpm++ 2m",
         "euler ancestral",
         "euler a",
         "euler",
         "sampler",
-        "aspect ratio",
-        "aspect",
-        "resolution",
-        "dimensions",
-        "format",
-        "size",
-        "wallpaper",
-        "canvas",
-        "cellphone",
-        "smartphone",
-        "iphone",
-        "phone",
-        "mobile",
-        "portrait",
-        "landscape",
-        "widescreen",
-        "horizontal",
-        "vertical",
-        "square",
-        "9:16",
-        "16:9",
-        "1:1",
     ] {
         m = m.replace(phrase, " ");
+    }
+    // Strip size aliases only when a size was actually extracted — otherwise
+    // scene nouns like "phone" in "a phone, 30 steps" would be erased and the
+    // line would falsely look settings-only.
+    if patch.size.is_some() {
+        for phrase in [
+            "phone wallpaper",
+            "mobile wallpaper",
+            "aspect ratio",
+            "aspect",
+            "resolution",
+            "dimensions",
+            "format",
+            "size",
+            "wallpaper",
+            "canvas",
+            "cellphone",
+            "smartphone",
+            "iphone",
+            "phone",
+            "mobile",
+            "portrait",
+            "landscape",
+            "widescreen",
+            "horizontal",
+            "vertical",
+            "square",
+            "9:16",
+            "16:9",
+            "1:1",
+        ] {
+            m = m.replace(phrase, " ");
+        }
     }
     const NOISE: &[&str] = &[
         "please", "set", "to", "of", "the", "a", "an", "use", "using", "and", "with", "my", "me",
@@ -968,14 +979,15 @@ fn capture_size(lower: &str) -> Option<String> {
         return Some(sz);
     }
 
-    // Ratios are unambiguous size asks.
-    if lower.contains("9:16") || lower.contains("9 / 16") || lower.contains("9/16") {
+    // Ratios are unambiguous size asks — require complete numeric tokens so
+    // "19:16" on a clock face does not match "9:16".
+    if contains_aspect_ratio(lower, "9", "16") {
         return Some("768x1344".into());
     }
-    if lower.contains("16:9") || lower.contains("16 / 9") || lower.contains("16/9") {
+    if contains_aspect_ratio(lower, "16", "9") {
         return Some("1344x768".into());
     }
-    if lower.contains("1:1") || lower.contains("1 / 1") || lower.contains("1/1") {
+    if contains_aspect_ratio(lower, "1", "1") {
         return Some("1024x1024".into());
     }
 
@@ -997,20 +1009,22 @@ fn capture_size(lower: &str) -> Option<String> {
         return None;
     }
 
+    // Orientation / format aliases before scene nouns (phone), so
+    // "… holding a phone, landscape format" picks landscape — not phone.
     const ALIAS_WORDS: &[(&str, &str)] = &[
         ("phone wallpaper", "768x1344"),
         ("mobile wallpaper", "768x1344"),
-        ("cellphone", "768x1344"),
-        ("smartphone", "768x1344"),
-        ("iphone", "768x1344"),
-        ("phone", "768x1344"),
-        ("mobile", "768x1344"),
         ("portrait", "832x1216"),
         ("vertical", "832x1216"),
         ("landscape", "1216x832"),
         ("widescreen", "1344x768"),
         ("horizontal", "1216x832"),
         ("square", "1024x1024"),
+        ("cellphone", "768x1344"),
+        ("smartphone", "768x1344"),
+        ("iphone", "768x1344"),
+        ("phone", "768x1344"),
+        ("mobile", "768x1344"),
     ];
     for (word, size) in ALIAS_WORDS {
         if contains_word(lower, word) {
@@ -1038,6 +1052,26 @@ fn capture_size(lower: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// True when `num:den` / `num/den` / `num / den` appears as a complete token
+/// (not embedded inside a larger number such as `19:16`).
+fn contains_aspect_ratio(hay: &str, num: &str, den: &str) -> bool {
+    for sep in [":", "/", " / "] {
+        let needle = format!("{num}{sep}{den}");
+        let mut start = 0;
+        while let Some(rel) = hay[start..].find(&needle) {
+            let idx = start + rel;
+            let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_digit();
+            let end = idx + needle.len();
+            let after_ok = end >= hay.len() || !hay.as_bytes()[end].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    false
 }
 
 pub(crate) fn contains_word(hay: &str, needle: &str) -> bool {
@@ -1210,9 +1244,20 @@ mod tests {
         assert!(phone_scene.size.is_none());
         assert!(!settings_command_only("a phone on a wooden desk"));
 
+        // Scene noun + other settings must not become settings-only after stripping phone.
+        assert!(!settings_command_only("a phone, 30 steps"));
+
         // Substring false positives must not count as size context.
         let false_ctx = patch_from_message("emphasize landscape aspects of information");
         assert!(false_ctx.size.is_none());
+
+        // Ratio tokens must be complete — "19:16" is not "9:16".
+        let clock = patch_from_message("a digital clock showing 19:16");
+        assert!(clock.size.is_none());
+
+        // Qualified orientation beats a scene "phone" noun.
+        let landscape = patch_from_message("draw a woman holding a phone, landscape format");
+        assert_eq!(landscape.size.as_deref(), Some("1216x832"));
     }
 
     #[test]
