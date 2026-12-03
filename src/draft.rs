@@ -1079,7 +1079,7 @@ pub fn apply_message_with(
     // answeredTopic and looks_like_delta skips the append-and-advance branch.
     // Re-run after pending is initialized for empty/fresh drafts so an opening
     // line that already names WxH does not leave size unanswered.
-    let mut size_completed = complete_pending_size_topic(&mut out, has_size_patch);
+    let size_completed = complete_pending_size_topic(&mut out, has_size_patch);
 
     match flow {
         Flow::Interview => {
