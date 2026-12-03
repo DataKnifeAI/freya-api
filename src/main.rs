@@ -197,7 +197,12 @@ fn build_cors(cfg: &Config) -> CorsLayer {
                 Method::DELETE,
                 Method::OPTIONS,
             ])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::IF_MATCH,
+            ])
+            .expose_headers([header::ETAG])
     } else if has_token {
         // Auth enabled, no explicit origins: do not use permissive `*`.
         CorsLayer::new()
@@ -208,7 +213,12 @@ fn build_cors(cfg: &Config) -> CorsLayer {
                 Method::DELETE,
                 Method::OPTIONS,
             ])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::IF_MATCH,
+            ])
+            .expose_headers([header::ETAG])
     } else {
         CorsLayer::permissive()
     }

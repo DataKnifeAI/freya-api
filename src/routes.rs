@@ -8364,21 +8364,32 @@ pub async fn workspace_put(
     headers: axum::http::HeaderMap,
     Json(ws): Json<crate::users::UserWorkspace>,
 ) -> ApiResult<Response> {
-    let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
-    let saved = state
-        .users
-        .save_workspace(&user.username, &ws, if_match)
-        .await
-        .map_err(|e| match e {
-            crate::users::WorkspaceSaveError::Conflict { current_revision } => {
-                ApiError::PreconditionFailed {
-                    message: "Workspace revision conflict — reload GET /v1/me/workspace and retry"
-                        .into(),
-                    revision: current_revision,
-                }
+    // Absent header → None (legacy LWW). Present but non-UTF8 → empty string so the
+    // store treats it as an invalid precondition (412), not an omitted header.
+    let if_match_owned: Option<String> = match headers.get(header::IF_MATCH) {
+        None => None,
+        Some(v) => Some(v.to_str().unwrap_or("").to_string()),
+    };
+    let users = state.users.clone();
+    let username = user.username.clone();
+    // Spawn so client disconnect cannot drop the workspace lock mid-write.
+    let saved = tokio::spawn(async move {
+        users
+            .save_workspace(&username, &ws, if_match_owned.as_deref())
+            .await
+    })
+    .await
+    .map_err(|e| ApiError::Msg(format!("workspace save task failed: {e}")))?
+    .map_err(|e| match e {
+        crate::users::WorkspaceSaveError::Conflict { current_revision } => {
+            ApiError::PreconditionFailed {
+                message: "Workspace revision conflict — reload GET /v1/me/workspace and retry"
+                    .into(),
+                revision: current_revision,
             }
-            crate::users::WorkspaceSaveError::Other(err) => ApiError::Msg(err.to_string()),
-        })?;
+        }
+        crate::users::WorkspaceSaveError::Other(err) => ApiError::Msg(err.to_string()),
+    })?;
     let etag = crate::users::workspace_etag(saved.revision);
     let body = Json(json!({
         "ok": true,

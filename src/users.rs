@@ -332,14 +332,23 @@ impl UserStore {
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
         let _guard = self.workspace_lock.lock().await;
-        self.load_workspace_unlocked(username).await
+        // Soft-default for GET: missing/unreadable → empty blob (revision 0).
+        self.try_load_workspace_unlocked(username)
+            .await
+            .unwrap_or_default()
     }
 
-    async fn load_workspace_unlocked(&self, username: &str) -> UserWorkspace {
+    /// Load for conditional save: missing file → default; I/O or JSON errors → Other.
+    async fn try_load_workspace_unlocked(
+        &self,
+        username: &str,
+    ) -> Result<UserWorkspace, WorkspaceSaveError> {
         let path = self.workspace_path(username);
         match tokio::fs::read(&path).await {
-            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-            Err(_) => UserWorkspace::default(),
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| WorkspaceSaveError::Other(anyhow::anyhow!("workspace decode: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserWorkspace::default()),
+            Err(e) => Err(WorkspaceSaveError::Other(e.into())),
         }
     }
 
@@ -353,7 +362,7 @@ impl UserStore {
         if_match: Option<&str>,
     ) -> Result<UserWorkspace, WorkspaceSaveError> {
         let _guard = self.workspace_lock.lock().await;
-        let current = self.load_workspace_unlocked(username).await;
+        let current = self.try_load_workspace_unlocked(username).await?;
 
         if let Some(raw) = if_match {
             match parse_workspace_if_match(raw) {
@@ -378,13 +387,18 @@ impl UserStore {
         }
         let raw =
             serde_json::to_vec_pretty(&next).map_err(|e| WorkspaceSaveError::Other(e.into()))?;
-        tokio::fs::write(path, raw)
+        // Atomic replace so a cancelled mid-write cannot leave a half file as "revision 0".
+        let tmp = path.with_extension("json.tmp");
+        tokio::fs::write(&tmp, &raw)
+            .await
+            .map_err(|e| WorkspaceSaveError::Other(e.into()))?;
+        tokio::fs::rename(&tmp, &path)
             .await
             .map_err(|e| WorkspaceSaveError::Other(e.into()))?;
         Ok(next)
     }
 
-    fn workspace_path(&self, username: &str) -> PathBuf {
+    pub(crate) fn workspace_path(&self, username: &str) -> PathBuf {
         self.root
             .join("workspaces")
             .join(format!("{}.json", normalize_username(username)))
@@ -545,5 +559,37 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_save_rejects_corrupt_file_instead_of_revision_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-corrupt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+        let path = store.workspace_path(user);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .expect("mkdir");
+        tokio::fs::write(&path, b"{not-json")
+            .await
+            .expect("write corrupt");
+
+        let err = store
+            .save_workspace(user, &example_workspace("example-session-a"), Some("\"0\""))
+            .await;
+        assert!(
+            matches!(err, Err(WorkspaceSaveError::Other(_))),
+            "corrupt file must not CAS as revision 0, got {err:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn empty_if_match_is_invalid_precondition() {
+        assert!(parse_workspace_if_match("").is_err());
     }
 }
