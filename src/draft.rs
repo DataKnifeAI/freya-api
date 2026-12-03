@@ -473,6 +473,24 @@ fn topic_already_answered(draft: &GenerateDraft, topic: &str) -> bool {
         .any(|t| normalize_topic_key(t) == key)
 }
 
+/// If a size patch is present and pending includes size/aspect/format, mark it answered.
+/// Returns true when a size topic was completed this call.
+fn complete_pending_size_topic(draft: &mut GenerateDraft, has_size: bool) -> bool {
+    if !has_size {
+        return false;
+    }
+    let size_topic = draft.interview.pending.iter().find_map(|t| {
+        let key = normalize_topic_key(t);
+        matches!(key.as_str(), "size" | "aspect" | "format").then_some(key)
+    });
+    if let Some(topic) = size_topic {
+        mark_topic_answered(draft, &topic);
+        true
+    } else {
+        false
+    }
+}
+
 /// Mark a topic answered and remove it from pending.
 pub fn mark_topic_answered(draft: &mut GenerateDraft, topic: &str) {
     let key = normalize_topic_key(topic);
@@ -1055,17 +1073,13 @@ pub fn apply_message_with(
 
     let patch = genmeta::patch_from_message(msg);
     apply_gen_patch(&mut out.meta, &patch);
+    let has_size_patch = patch.size.is_some();
     // Typed size answers (including settings-only "768 × 1344") should complete a
     // pending size/aspect/format interview topic even when the client omits
     // answeredTopic and looks_like_delta skips the append-and-advance branch.
-    let size_topic = out.interview.pending.iter().find_map(|t| {
-        let key = normalize_topic_key(t);
-        matches!(key.as_str(), "size" | "aspect" | "format").then_some(key)
-    });
-    let size_completed = patch.size.is_some() && size_topic.is_some();
-    if let Some(topic) = size_topic.filter(|_| size_completed) {
-        mark_topic_answered(&mut out, &topic);
-    }
+    // Re-run after pending is initialized for empty/fresh drafts so an opening
+    // line that already names WxH does not leave size unanswered.
+    let mut size_completed = complete_pending_size_topic(&mut out, has_size_patch);
 
     match flow {
         Flow::Interview => {
@@ -1096,6 +1110,7 @@ pub fn apply_message_with(
                 out.interview.pending = default_pending_topics(msg);
                 out.interview.answered.clear();
                 out.status = "interviewing".into();
+                let _ = complete_pending_size_topic(&mut out, has_size_patch);
             } else if !out.prompt.eq_ignore_ascii_case(msg)
                 && !looks_like_delta(msg)
                 && !prompt_already_contains(&out.prompt, msg)
@@ -1113,6 +1128,7 @@ pub fn apply_message_with(
                     mark_topic_answered(&mut out, &topic);
                 } else if out.interview.pending.is_empty() && !out.has_scene() {
                     out.interview.pending = default_pending_topics(msg);
+                    let _ = complete_pending_size_topic(&mut out, has_size_patch);
                 }
                 scrub_answered_from_pending(&mut out);
                 if out.has_scene() && out.interview.pending.is_empty() {
@@ -1126,6 +1142,7 @@ pub fn apply_message_with(
                         .into_iter()
                         .filter(|t| !topic_already_answered(&out, t))
                         .collect();
+                    let _ = complete_pending_size_topic(&mut out, has_size_patch);
                 }
                 scrub_answered_from_pending(&mut out);
                 if out.has_scene() && out.interview.pending.is_empty() {
@@ -1843,6 +1860,21 @@ mod tests {
         // Size answer must not also consume the next interview topic.
         assert!(out.interview.pending.iter().any(|t| t == "mood"));
         assert!(!out.interview.answered.iter().any(|t| t == "mood"));
+    }
+
+    #[test]
+    fn opening_message_with_size_completes_new_size_topic() {
+        let d = GenerateDraft::default();
+        let out = apply_message(
+            &d,
+            "help me make a phone wallpaper at 768x1344",
+            Flow::Interview,
+        );
+        assert_eq!(out.meta.size.as_deref(), Some("768x1344"));
+        assert!(out.interview.answered.iter().any(|t| t == "size"));
+        assert!(!out.interview.pending.iter().any(|t| t == "size"));
+        // Other interview topics from the fresh ask remain open.
+        assert!(out.interview.pending.iter().any(|t| t == "subject" || t == "setting"));
     }
 
     #[test]
