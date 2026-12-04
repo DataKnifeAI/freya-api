@@ -491,10 +491,12 @@ impl UserStore {
         Ok(removed)
     }
 
-    pub async fn resolve_session(&self, token: &str) -> Option<AuthUser> {
+    /// Resolve a human session bearer.
+    /// `Ok(None)` = verified miss (401). `Err` = store unavailable (503 — do not wipe client bearer).
+    pub async fn resolve_session(&self, token: &str) -> anyhow::Result<Option<AuthUser>> {
         let tok = token.trim();
         if tok.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Machine tokens and garbage bearers must not hammer shared sessions I/O.
         let looks_like_session = tok.starts_with("s_") && tok.len() > 3;
@@ -504,10 +506,10 @@ impl UserStore {
                 Some(rec)
                     if !(looks_like_session && self.sessions_disk_changed().await) =>
                 {
-                    return Some(Self::auth_user_from_session(rec));
+                    return Ok(Some(Self::auth_user_from_session(rec)));
                 }
                 Some(_) => { /* peer revoke — reload below */ }
-                None if !looks_like_session => return None,
+                None if !looks_like_session => return Ok(None),
                 None => {}
             }
         }
@@ -518,22 +520,18 @@ impl UserStore {
             let sessions = self.sessions.read().await;
             if let Some(rec) = sessions.sessions.get(tok) {
                 if !self.sessions_disk_changed().await {
-                    return Some(Self::auth_user_from_session(rec));
+                    return Ok(Some(Self::auth_user_from_session(rec)));
                 }
             }
         }
-        let Ok(file_lock) = SessionsFileLock::acquire_async(self.root.clone()).await else {
-            return None;
-        };
-        if self.replace_sessions_from_disk().await.is_err() {
-            return None;
-        }
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
         drop(file_lock);
         let sessions = self.sessions.read().await;
-        sessions
+        Ok(sessions
             .sessions
             .get(tok)
-            .map(Self::auth_user_from_session)
+            .map(Self::auth_user_from_session))
     }
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
@@ -693,12 +691,31 @@ fn write_sessions_atomic(path: &Path, tmp: &Path, raw: &[u8]) -> anyhow::Result<
         .mode(0o600)
         .open(tmp)
         .map_err(|e| anyhow::anyhow!("create sessions tmp: {e}"))?;
+    struct TmpGuard<'a>(&'a Path, bool);
+    impl Drop for TmpGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let mut guard = TmpGuard(tmp, true);
     f.write_all(raw)
         .map_err(|e| anyhow::anyhow!("write sessions tmp: {e}"))?;
     f.sync_all()
         .map_err(|e| anyhow::anyhow!("sync sessions tmp: {e}"))?;
     drop(f);
     std::fs::rename(tmp, path).map_err(|e| anyhow::anyhow!("rename sessions.json: {e}"))?;
+    guard.1 = false;
+    // Durability of the rename requires syncing the parent directory.
+    if let Some(parent) = path.parent() {
+        let dir = OpenOptions::new()
+            .read(true)
+            .open(parent)
+            .map_err(|e| anyhow::anyhow!("open sessions dir for sync: {e}"))?;
+        dir.sync_all()
+            .map_err(|e| anyhow::anyhow!("sync sessions dir (rename durability unconfirmed): {e}"))?;
+    }
     Ok(())
 }
 
@@ -733,11 +750,12 @@ async fn load_users(root: &Path) -> anyhow::Result<UsersFile> {
 
 async fn load_sessions(root: &Path) -> anyhow::Result<SessionsFile> {
     let path = root.join("sessions.json");
-    if !path.exists() {
-        return Ok(SessionsFile::default());
+    match tokio::fs::read(&path).await {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| anyhow::anyhow!("decode sessions.json: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionsFile::default()),
+        Err(e) => Err(e.into()),
     }
-    let raw = tokio::fs::read(path).await?;
-    Ok(serde_json::from_slice(&raw).unwrap_or_default())
 }
 
 /// Default users dir: sibling of secrets file (`…/users`).
@@ -944,10 +962,18 @@ mod tests {
         // Simulate another API replica that started before the mint (empty memory).
         let store_b = empty_peer_store(root.clone());
         assert!(
-            store_b.resolve_session(&token).await.is_some(),
+            store_b
+                .resolve_session(&token)
+                .await
+                .expect("resolve")
+                .is_some(),
             "peer pod must accept a session minted to shared sessions.json"
         );
-        let me = store_b.resolve_session(&token).await.expect("resolved");
+        let me = store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .expect("resolved");
         assert_eq!(me.username, "example-sso");
         assert_eq!(me.kind, AuthKind::Session);
 
@@ -981,7 +1007,11 @@ mod tests {
             "peer mint must keep earlier session on disk"
         );
         assert!(disk.sessions.contains_key(&token_b));
-        assert!(store_a.resolve_session(&token_b).await.is_some());
+        assert!(store_a
+            .resolve_session(&token_b)
+            .await
+            .expect("resolve")
+            .is_some());
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }
@@ -1000,7 +1030,11 @@ mod tests {
         let token = store_a.mint_session(&user).await.expect("mint");
 
         let store_b = empty_peer_store(root.clone());
-        assert!(store_b.resolve_session(&token).await.is_some());
+        assert!(store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_some());
 
         assert!(store_a.revoke_session(&token).await.expect("revoke"));
 
@@ -1017,8 +1051,16 @@ mod tests {
             !disk.sessions.contains_key(&token),
             "revoked session must stay off disk after peer mint"
         );
-        assert!(store_b.resolve_session(&token).await.is_none());
-        assert!(store_a.resolve_session(&token).await.is_none());
+        assert!(store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_none());
+        assert!(store_a
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_none());
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }

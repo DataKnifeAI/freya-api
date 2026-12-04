@@ -8331,8 +8331,13 @@ pub async fn auth_me(
 
 pub async fn auth_logout(
     State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<Json<Value>> {
+    // Machine / open-dev bearers are not session store entries — skip revoke.
+    if !matches!(user.kind, crate::users::AuthKind::Session) {
+        return Ok(Json(json!({ "ok": true })));
+    }
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
