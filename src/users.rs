@@ -460,6 +460,8 @@ impl UserStore {
         };
         // Cross-replica flock + disk replace before write so peers cannot clobber
         // or resurrect revoked sessions from stale memory.
+        // Rollout: drain pre-lock writers before this build mints (see README
+        // "Multi-replica sessions / rollout") — old pods still overwrite without flock.
         let _io = self.sessions_io.lock().await;
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
         self.replace_sessions_from_disk().await?;
