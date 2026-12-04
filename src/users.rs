@@ -7,9 +7,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 
 pub const ROLE_ADMIN: &str = "admin";
@@ -218,23 +220,45 @@ struct SessionsFileLock {
 }
 
 impl SessionsFileLock {
-    fn acquire(root: &Path) -> anyhow::Result<Self> {
+    /// Non-blocking try; returns `Ok(None)` when another process holds the lock.
+    fn try_acquire(root: &Path) -> anyhow::Result<Option<Self>> {
         let path = root.join("sessions.lock");
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&path)
             .map_err(|e| anyhow::anyhow!("open sessions.lock: {e}"))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            anyhow::bail!(
-                "flock sessions.lock: {}",
-                std::io::Error::last_os_error()
-            );
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { file }));
         }
-        Ok(Self { file })
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Ok(None);
+        }
+        Err(anyhow::anyhow!("flock sessions.lock: {err}"))
+    }
+
+    /// Acquire without parking a Tokio worker on a blocking `LOCK_EX` wait.
+    async fn acquire_async(root: PathBuf) -> anyhow::Result<Self> {
+        for attempt in 0..120u32 {
+            let root_try = root.clone();
+            let got = tokio::task::spawn_blocking(move || Self::try_acquire(&root_try))
+                .await
+                .map_err(|e| anyhow::anyhow!("sessions.lock join: {e}"))??;
+            if let Some(lock) = got {
+                return Ok(lock);
+            }
+            let delay_ms = 5 + u64::from(attempt.min(40));
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        anyhow::bail!("timeout waiting for sessions.lock")
     }
 }
 
@@ -250,8 +274,11 @@ impl UserStore {
     pub async fn open(root: PathBuf) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(&root).await?;
         let users = load_users(&root).await?;
+        // One flock covers map + mtime so a peer revoke cannot desync freshness.
+        let _file = SessionsFileLock::acquire_async(root.clone()).await?;
         let sessions = load_sessions(&root).await?;
         let loaded_mtime = sessions_file_mtime(&root).await;
+        drop(_file);
         let store = Self {
             root,
             users: RwLock::new(users),
@@ -400,20 +427,23 @@ impl UserStore {
         drop(file);
         if removed {
             self.persist_users().await?;
-            // Drop sessions for that user (disk-authoritative reload under flock).
-            let _io = self.sessions_io.lock().await;
-            let _file = match SessionsFileLock::acquire(&self.root) {
-                Ok(f) => f,
-                Err(_) => return Ok(true),
-            };
-            let _ = self.replace_sessions_from_disk().await;
-            {
-                let mut sessions = self.sessions.write().await;
-                sessions.sessions.retain(|_, s| s.username != key);
-            }
-            let _ = self.persist_sessions().await;
         }
+        // Session cleanup is always attempted so a prior partial delete can retry
+        // after the user record is already gone.
+        self.purge_user_sessions(&key).await?;
         Ok(removed)
+    }
+
+    /// Disk-authoritative remove of every session for `username`.
+    async fn purge_user_sessions(&self, username: &str) -> anyhow::Result<()> {
+        let _io = self.sessions_io.lock().await;
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.sessions.retain(|_, s| s.username != username);
+        }
+        self.persist_sessions_holding_lock(file_lock).await
     }
 
     pub async fn mint_session(&self, user: &UserRecord) -> anyhow::Result<String> {
@@ -431,36 +461,34 @@ impl UserStore {
         // Cross-replica flock + disk replace before write so peers cannot clobber
         // or resurrect revoked sessions from stale memory.
         let _io = self.sessions_io.lock().await;
-        let _file = SessionsFileLock::acquire(&self.root)?;
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
         self.replace_sessions_from_disk().await?;
         {
             let mut sessions = self.sessions.write().await;
             sessions.sessions.insert(token.clone(), rec);
         }
-        self.persist_sessions().await?;
+        self.persist_sessions_holding_lock(file_lock).await?;
         Ok(token)
     }
 
-    pub async fn revoke_session(&self, token: &str) -> bool {
+    /// Revoke a session bearer. `Ok(false)` = unknown token; `Err` = store failure
+    /// (caller must not report successful logout).
+    pub async fn revoke_session(&self, token: &str) -> anyhow::Result<bool> {
         let tok = token.trim();
         if tok.is_empty() {
-            return false;
+            return Ok(false);
         }
         let _io = self.sessions_io.lock().await;
-        let Ok(_file) = SessionsFileLock::acquire(&self.root) else {
-            return false;
-        };
-        if self.replace_sessions_from_disk().await.is_err() {
-            return false;
-        }
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
         let removed = {
             let mut sessions = self.sessions.write().await;
             sessions.sessions.remove(tok).is_some()
         };
         if removed {
-            let _ = self.persist_sessions().await;
+            self.persist_sessions_holding_lock(file_lock).await?;
         }
-        removed
+        Ok(removed)
     }
 
     pub async fn resolve_session(&self, token: &str) -> Option<AuthUser> {
@@ -494,12 +522,13 @@ impl UserStore {
                 }
             }
         }
-        let Ok(_file) = SessionsFileLock::acquire(&self.root) else {
+        let Ok(file_lock) = SessionsFileLock::acquire_async(self.root.clone()).await else {
             return None;
         };
         if self.replace_sessions_from_disk().await.is_err() {
             return None;
         }
+        drop(file_lock);
         let sessions = self.sessions.read().await;
         sessions
             .sessions
@@ -625,21 +654,52 @@ impl UserStore {
         Ok(())
     }
 
-    async fn persist_sessions(&self) -> anyhow::Result<()> {
-        let file = self.sessions.read().await;
-        let raw = serde_json::to_vec_pretty(&*file)?;
-        drop(file);
-        // Atomic replace so peer reload never observes a partial JSON body.
+    /// Persist while transferring ownership of `file_lock` into a blocking task so a
+    /// cancelled request cannot unlock before rename finishes.
+    async fn persist_sessions_holding_lock(
+        &self,
+        file_lock: SessionsFileLock,
+    ) -> anyhow::Result<()> {
+        let raw = {
+            let file = self.sessions.read().await;
+            serde_json::to_vec_pretty(&*file)?
+        };
         let path = self.sessions_path();
         let tmp = path.with_extension(format!(
             "json.tmp.{}",
             uuid::Uuid::new_v4().simple()
         ));
-        tokio::fs::write(&tmp, &raw).await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        *self.sessions_loaded_mtime.lock().await = sessions_file_mtime(&self.root).await;
+        let join = tokio::task::spawn_blocking(move || {
+            let _held = file_lock;
+            write_sessions_atomic(&path, &tmp, &raw)?;
+            let mtime = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            Ok::<_, anyhow::Error>(mtime)
+        });
+        let mtime = join
+            .await
+            .map_err(|e| anyhow::anyhow!("sessions persist join: {e}"))??;
+        *self.sessions_loaded_mtime.lock().await = mtime;
         Ok(())
     }
+}
+
+fn write_sessions_atomic(path: &Path, tmp: &Path, raw: &[u8]) -> anyhow::Result<()> {
+    // Owner-only mode: do not inherit a permissive umask onto bearer tokens.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+        .map_err(|e| anyhow::anyhow!("create sessions tmp: {e}"))?;
+    f.write_all(raw)
+        .map_err(|e| anyhow::anyhow!("write sessions tmp: {e}"))?;
+    f.sync_all()
+        .map_err(|e| anyhow::anyhow!("sync sessions tmp: {e}"))?;
+    drop(f);
+    std::fs::rename(tmp, path).map_err(|e| anyhow::anyhow!("rename sessions.json: {e}"))?;
+    Ok(())
 }
 
 async fn sessions_file_mtime(root: &Path) -> Option<SystemTime> {
@@ -942,7 +1002,7 @@ mod tests {
         let store_b = empty_peer_store(root.clone());
         assert!(store_b.resolve_session(&token).await.is_some());
 
-        assert!(store_a.revoke_session(&token).await);
+        assert!(store_a.revoke_session(&token).await.expect("revoke"));
 
         // Peer mint must replace from disk (not insert-only merge) so the
         // revoked bearer is not written back.

@@ -8332,15 +8332,21 @@ pub async fn auth_me(
 pub async fn auth_logout(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if let Some(tok) = auth.strip_prefix("Bearer ") {
-        let _ = state.users.revoke_session(tok.trim()).await;
+        // Durable revoke: surface store failures so clients do not treat a
+        // still-valid bearer as signed out.
+        state
+            .users
+            .revoke_session(tok.trim())
+            .await
+            .map_err(|e| ApiError::Unavailable(format!("logout session revoke failed: {e}")))?;
     }
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn workspace_get(
