@@ -76,6 +76,14 @@ docker run --rm -p 8080:8080 \
 
 Published image name: **`library/freya-api`** (Harbor). Operator / Compose pin the tag; this repo does not own cluster manifests.
 
+## Multi-replica sessions / rollout
+
+Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRETS_FILE`) as `sessions.json`, coordinated with `sessions.lock`.
+
+- **Replicas >1** need that directory on a **shared RWX** volume so every pod sees the same sessions and can take the file lock.
+- **Rolling update:** older builds write `sessions.json` without the lock / disk-merge path. **Drain or stop old freya-api replicas before new pods mint or revoke sessions** (scale to the new Revision / wait for old pods to terminate). Mixing old and new writers on the same file can drop peer-minted sessions and bounce Authentik users back to the login overlay.
+- After cutover: Authentik → Studio (or guidelines), not login; `freya.apiToken` stays `s_…`; `GET /v1/auth/me` returns 200.
+
 ## Layout
 
 | Path | Purpose |

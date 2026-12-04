@@ -8331,16 +8331,27 @@ pub async fn auth_me(
 
 pub async fn auth_logout(
     State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     headers: axum::http::HeaderMap,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
+    // Machine / open-dev bearers are not session store entries — skip revoke.
+    if !matches!(user.kind, crate::users::AuthKind::Session) {
+        return Ok(Json(json!({ "ok": true })));
+    }
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if let Some(tok) = auth.strip_prefix("Bearer ") {
-        let _ = state.users.revoke_session(tok.trim()).await;
+        // Durable revoke: surface store failures so clients do not treat a
+        // still-valid bearer as signed out.
+        state
+            .users
+            .revoke_session(tok.trim())
+            .await
+            .map_err(|e| ApiError::Unavailable(format!("logout session revoke failed: {e}")))?;
     }
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn workspace_get(
