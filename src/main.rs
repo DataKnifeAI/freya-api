@@ -288,7 +288,10 @@ async fn require_api_token(
             }
             Ok(None) => {}
             // Store unavailable — 503 so freya-web keeps the bearer (not a confirmed 401).
-            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(e) => {
+                tracing::error!(error = %e, "session store unavailable during bearer resolve");
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
     }
 

@@ -441,6 +441,8 @@ impl UserStore {
         self.replace_sessions_from_disk().await?;
         {
             let mut sessions = self.sessions.write().await;
+            // Force reload if persist fails or the request is cancelled mid-write.
+            *self.sessions_loaded_mtime.lock().await = None;
             sessions.sessions.retain(|_, s| s.username != username);
         }
         self.persist_sessions_holding_lock(file_lock).await
@@ -467,6 +469,8 @@ impl UserStore {
         self.replace_sessions_from_disk().await?;
         {
             let mut sessions = self.sessions.write().await;
+            // Force reload if persist fails or the request is cancelled mid-write.
+            *self.sessions_loaded_mtime.lock().await = None;
             sessions.sessions.insert(token.clone(), rec);
         }
         self.persist_sessions_holding_lock(file_lock).await?;
@@ -485,7 +489,12 @@ impl UserStore {
         self.replace_sessions_from_disk().await?;
         let removed = {
             let mut sessions = self.sessions.write().await;
-            sessions.sessions.remove(tok).is_some()
+            let removed = sessions.sessions.remove(tok).is_some();
+            if removed {
+                // Force reload if persist fails or the request is cancelled mid-write.
+                *self.sessions_loaded_mtime.lock().await = None;
+            }
+            removed
         };
         if removed {
             self.persist_sessions_holding_lock(file_lock).await?;
@@ -512,6 +521,8 @@ impl UserStore {
                 }
                 Some(_) => { /* peer revoke — reload below */ }
                 None if !looks_like_session => return Ok(None),
+                // Verified miss: no peer write since last load — skip flock/reload.
+                None if !self.sessions_disk_changed().await => return Ok(None),
                 None => {}
             }
         }
@@ -520,10 +531,12 @@ impl UserStore {
         let _io = self.sessions_io.lock().await;
         {
             let sessions = self.sessions.read().await;
-            if let Some(rec) = sessions.sessions.get(tok) {
-                if !self.sessions_disk_changed().await {
+            match sessions.sessions.get(tok) {
+                Some(rec) if !self.sessions_disk_changed().await => {
                     return Ok(Some(Self::auth_user_from_session(rec)));
                 }
+                None if !self.sessions_disk_changed().await => return Ok(None),
+                _ => {}
             }
         }
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
@@ -946,6 +959,29 @@ mod tests {
             sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_session_verified_miss_without_disk_change() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-miss-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = store
+            .upsert_user("example-sso", Some(ROLE_USER), Some("Example SSO"))
+            .await
+            .expect("upsert");
+        let _ = store.mint_session(&user).await.expect("mint");
+
+        // Unknown session-shaped bearer must be a verified miss while mtime matches.
+        assert!(store
+            .resolve_session("s_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+            .await
+            .expect("resolve")
+            .is_none());
+
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     #[tokio::test]
