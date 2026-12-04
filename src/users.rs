@@ -201,6 +201,8 @@ pub struct UserStore {
     root: PathBuf,
     users: RwLock<UsersFile>,
     sessions: RwLock<SessionsFile>,
+    /// Serializes sessions.json merge / mint / revoke across API replicas sharing a PVC.
+    sessions_io: tokio::sync::Mutex<()>,
     /// Serializes read-modify-write for per-user workspace blobs (multi-device PUT safety).
     workspace_lock: tokio::sync::Mutex<()>,
 }
@@ -214,10 +216,35 @@ impl UserStore {
             root,
             users: RwLock::new(users),
             sessions: RwLock::new(sessions),
+            sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         };
         store.ensure_bootstrap_admins().await?;
         Ok(store)
+    }
+
+    fn auth_user_from_session(rec: &SessionRecord) -> AuthUser {
+        AuthUser {
+            username: rec.username.clone(),
+            role: rec.role.clone(),
+            display_name: if rec.display_name.is_empty() {
+                rec.username.clone()
+            } else {
+                rec.display_name.clone()
+            },
+            kind: AuthKind::Session,
+        }
+    }
+
+    /// Pull peer-minted (or peer-revoked) sessions from shared `sessions.json` into memory.
+    /// Keeps local-only keys that are not on disk yet (in-flight mint on this pod).
+    async fn merge_sessions_from_disk(&self) -> anyhow::Result<()> {
+        let disk = load_sessions(&self.root).await?;
+        let mut sessions = self.sessions.write().await;
+        for (token, rec) in disk.sessions {
+            sessions.sessions.entry(token).or_insert(rec);
+        }
+        Ok(())
     }
 
     async fn ensure_bootstrap_admins(&self) -> anyhow::Result<()> {
@@ -316,10 +343,13 @@ impl UserStore {
         drop(file);
         if removed {
             self.persist_users().await?;
-            // Drop sessions for that user
-            let mut sessions = self.sessions.write().await;
-            sessions.sessions.retain(|_, s| s.username != key);
-            drop(sessions);
+            // Drop sessions for that user (merge peers first so we do not resurrect them).
+            let _io = self.sessions_io.lock().await;
+            let _ = self.merge_sessions_from_disk().await;
+            {
+                let mut sessions = self.sessions.write().await;
+                sessions.sessions.retain(|_, s| s.username != key);
+            }
             self.persist_sessions().await?;
         }
         Ok(removed)
@@ -337,6 +367,9 @@ impl UserStore {
             display_name: user.display_name.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
+        // Merge peer mints before write so a concurrent replica cannot clobber us.
+        let _io = self.sessions_io.lock().await;
+        self.merge_sessions_from_disk().await?;
         {
             let mut sessions = self.sessions.write().await;
             sessions.sessions.insert(token.clone(), rec);
@@ -346,9 +379,16 @@ impl UserStore {
     }
 
     pub async fn revoke_session(&self, token: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        let removed = sessions.sessions.remove(token.trim()).is_some();
-        drop(sessions);
+        let tok = token.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        let _io = self.sessions_io.lock().await;
+        let _ = self.merge_sessions_from_disk().await;
+        let removed = {
+            let mut sessions = self.sessions.write().await;
+            sessions.sessions.remove(tok).is_some()
+        };
         if removed {
             let _ = self.persist_sessions().await;
         }
@@ -356,18 +396,33 @@ impl UserStore {
     }
 
     pub async fn resolve_session(&self, token: &str) -> Option<AuthUser> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(rec) = sessions.sessions.get(tok) {
+                return Some(Self::auth_user_from_session(rec));
+            }
+        }
+        // Authentik SSO often mints on one API pod while the next `/v1/*` lands on
+        // another. Reload shared sessions.json once before rejecting the bearer.
+        let _io = self.sessions_io.lock().await;
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(rec) = sessions.sessions.get(tok) {
+                return Some(Self::auth_user_from_session(rec));
+            }
+        }
+        if self.merge_sessions_from_disk().await.is_err() {
+            return None;
+        }
         let sessions = self.sessions.read().await;
-        let rec = sessions.sessions.get(token.trim())?;
-        Some(AuthUser {
-            username: rec.username.clone(),
-            role: rec.role.clone(),
-            display_name: if rec.display_name.is_empty() {
-                rec.username.clone()
-            } else {
-                rec.display_name.clone()
-            },
-            kind: AuthKind::Session,
-        })
+        sessions
+            .sessions
+            .get(tok)
+            .map(Self::auth_user_from_session)
     }
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
@@ -701,5 +756,77 @@ mod tests {
     #[test]
     fn empty_if_match_is_invalid_precondition() {
         assert!(parse_workspace_if_match("").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_session_reloads_peer_mint_from_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-reload-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store_a = UserStore::open(root.clone()).await.expect("open store a");
+        let user = store_a
+            .upsert_user("example-sso", Some(ROLE_USER), Some("Example SSO"))
+            .await
+            .expect("upsert");
+        let token = store_a.mint_session(&user).await.expect("mint on a");
+
+        // Simulate another API replica that started before the mint (empty memory).
+        let store_b = UserStore {
+            root: root.clone(),
+            users: RwLock::new(UsersFile::default()),
+            sessions: RwLock::new(SessionsFile::default()),
+            sessions_io: tokio::sync::Mutex::new(()),
+            workspace_lock: tokio::sync::Mutex::new(()),
+        };
+        assert!(
+            store_b.resolve_session(&token).await.is_some(),
+            "peer pod must accept a session minted to shared sessions.json"
+        );
+        let me = store_b.resolve_session(&token).await.expect("resolved");
+        assert_eq!(me.username, "example-sso");
+        assert_eq!(me.kind, AuthKind::Session);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn mint_session_merges_peer_disk_before_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-merge-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store_a = UserStore::open(root.clone()).await.expect("open store a");
+        let user_a = store_a
+            .upsert_user("example-a", Some(ROLE_USER), Some("A"))
+            .await
+            .expect("upsert a");
+        let token_a = store_a.mint_session(&user_a).await.expect("mint a");
+
+        // Second replica with stale empty memory must not clobber token_a on mint.
+        let store_b = UserStore {
+            root: root.clone(),
+            users: RwLock::new(UsersFile {
+                users: vec![user_a.clone()],
+            }),
+            sessions: RwLock::new(SessionsFile::default()),
+            sessions_io: tokio::sync::Mutex::new(()),
+            workspace_lock: tokio::sync::Mutex::new(()),
+        };
+        let user_b = store_b
+            .upsert_user("example-b", Some(ROLE_USER), Some("B"))
+            .await
+            .expect("upsert b");
+        let token_b = store_b.mint_session(&user_b).await.expect("mint b");
+
+        let disk = load_sessions(&root).await.expect("load disk");
+        assert!(
+            disk.sessions.contains_key(&token_a),
+            "peer mint must keep earlier session on disk"
+        );
+        assert!(disk.sessions.contains_key(&token_b));
+        assert!(store_a.resolve_session(&token_b).await.is_some());
+
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }
