@@ -514,6 +514,39 @@ impl UserStore {
         Ok(removed)
     }
 
+    /// Snapshot memory hit + loaded generation under the read lock, then compare to
+    /// disk without holding that lock across metadata I/O. If the loaded id was
+    /// cleared/changed while we stated (failed mutate), force the reload path.
+    async fn resolve_session_fast_path(
+        &self,
+        tok: &str,
+    ) -> anyhow::Result<Option<Option<AuthUser>>> {
+        let (present, loaded_id) = {
+            let sessions = self.sessions.read().await;
+            let present = sessions.sessions.get(tok).cloned();
+            let loaded_id = *self.sessions_loaded_id.lock().await;
+            (present, loaded_id)
+        };
+        let disk_id = sessions_file_id(&self.root).await?;
+        let generation_unchanged = match (loaded_id, disk_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !generation_unchanged {
+            return Ok(None);
+        }
+        // Failed/cancelled persist clears `sessions_loaded_id` before rename; that
+        // must not look like a verified miss/hit against a stale snapshot.
+        let loaded_now = *self.sessions_loaded_id.lock().await;
+        if loaded_now != loaded_id {
+            return Ok(None);
+        }
+        Ok(Some(
+            present.map(|rec| Self::auth_user_from_session(&rec)),
+        ))
+    }
+
     /// Resolve a human session bearer.
     /// `Ok(None)` = verified miss (401). `Err` = store unavailable (503 — do not wipe client bearer).
     pub async fn resolve_session(&self, token: &str) -> anyhow::Result<Option<AuthUser>> {
@@ -532,35 +565,14 @@ impl UserStore {
                 .map(Self::auth_user_from_session));
         }
 
-        // Hold the read guard across freshness + lookup so a concurrent mutate that
-        // clears `sessions_loaded_id` (failed/cancelled persist) cannot race a stale
-        // "unchanged" result into Ok(None)/Ok(Some) before reload.
-        {
-            let sessions = self.sessions.read().await;
-            let disk_changed = self.sessions_disk_changed().await?;
-            match sessions.sessions.get(tok) {
-                Some(rec) if !disk_changed => {
-                    return Ok(Some(Self::auth_user_from_session(rec)));
-                }
-                Some(_) => { /* peer revoke — reload below */ }
-                // Verified miss: no peer write since last load — skip flock/reload.
-                None if !disk_changed => return Ok(None),
-                None => {}
-            }
+        if let Some(answer) = self.resolve_session_fast_path(tok).await? {
+            return Ok(answer);
         }
         // Authentik SSO often mints on one API pod while the next `/v1/*` lands on
         // another. Reload shared sessions.json under flock before rejecting.
         let _io = self.sessions_io.lock().await;
-        {
-            let sessions = self.sessions.read().await;
-            let disk_changed = self.sessions_disk_changed().await?;
-            match sessions.sessions.get(tok) {
-                Some(rec) if !disk_changed => {
-                    return Ok(Some(Self::auth_user_from_session(rec)));
-                }
-                None if !disk_changed => return Ok(None),
-                _ => {}
-            }
+        if let Some(answer) = self.resolve_session_fast_path(tok).await? {
+            return Ok(answer);
         }
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
         self.replace_sessions_from_disk().await?;

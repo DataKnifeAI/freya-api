@@ -8334,20 +8334,24 @@ pub async fn auth_logout(
     axum::Extension(user): axum::Extension<crate::users::AuthUser>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    // Machine / open-dev bearers are not session store entries — skip revoke.
-    if !matches!(user.kind, crate::users::AuthKind::Session) {
+    // Machine tokens are not session-store entries.
+    if matches!(user.kind, crate::users::AuthKind::Machine) {
         return Ok(Json(json!({ "ok": true })));
     }
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if let Some(tok) = auth.strip_prefix("Bearer ") {
-        // Durable revoke: surface store failures so clients do not treat a
-        // still-valid bearer as signed out.
+    let Some(tok) = auth.strip_prefix("Bearer ").map(str::trim) else {
+        return Ok(Json(json!({ "ok": true })));
+    };
+    // Session auth: always revoke. Open-dev (auth temporarily off): still revoke a
+    // session-shaped bearer so re-enabling auth cannot resurrect a logged-out SSO token.
+    let looks_like_session = tok.starts_with("s_") && tok.len() > 3;
+    if matches!(user.kind, crate::users::AuthKind::Session) || looks_like_session {
         state
             .users
-            .revoke_session(tok.trim())
+            .revoke_session(tok)
             .await
             .map_err(|e| ApiError::Unavailable(format!("logout session revoke failed: {e}")))?;
     }
