@@ -521,18 +521,28 @@ impl UserStore {
         if tok.is_empty() {
             return Ok(None);
         }
-        // Machine tokens and garbage bearers must not hammer shared sessions I/O.
+        // Machine tokens and garbage bearers must not hammer shared sessions I/O
+        // (no metadata lookup / flock). Session-shaped tokens only below.
         let looks_like_session = tok.starts_with("s_") && tok.len() > 3;
-        // Stat before match: `?` cannot run inside match guards.
-        let disk_changed = self.sessions_disk_changed().await?;
+        if !looks_like_session {
+            let sessions = self.sessions.read().await;
+            return Ok(sessions
+                .sessions
+                .get(tok)
+                .map(Self::auth_user_from_session));
+        }
+
+        // Hold the read guard across freshness + lookup so a concurrent mutate that
+        // clears `sessions_loaded_id` (failed/cancelled persist) cannot race a stale
+        // "unchanged" result into Ok(None)/Ok(Some) before reload.
         {
             let sessions = self.sessions.read().await;
+            let disk_changed = self.sessions_disk_changed().await?;
             match sessions.sessions.get(tok) {
-                Some(rec) if !(looks_like_session && disk_changed) => {
+                Some(rec) if !disk_changed => {
                     return Ok(Some(Self::auth_user_from_session(rec)));
                 }
                 Some(_) => { /* peer revoke — reload below */ }
-                None if !looks_like_session => return Ok(None),
                 // Verified miss: no peer write since last load — skip flock/reload.
                 None if !disk_changed => return Ok(None),
                 None => {}
@@ -541,9 +551,9 @@ impl UserStore {
         // Authentik SSO often mints on one API pod while the next `/v1/*` lands on
         // another. Reload shared sessions.json under flock before rejecting.
         let _io = self.sessions_io.lock().await;
-        let disk_changed = self.sessions_disk_changed().await?;
         {
             let sessions = self.sessions.read().await;
+            let disk_changed = self.sessions_disk_changed().await?;
             match sessions.sessions.get(tok) {
                 Some(rec) if !disk_changed => {
                     return Ok(Some(Self::auth_user_from_session(rec)));
