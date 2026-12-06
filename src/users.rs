@@ -6,8 +6,23 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
+
+/// Identity of a `sessions.json` generation after atomic replace.
+/// mtime alone is not enough: sequential replacements can share a timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionsFileId {
+    mtime: SystemTime,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
 
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_USER: &str = "user";
@@ -201,23 +216,154 @@ pub struct UserStore {
     root: PathBuf,
     users: RwLock<UsersFile>,
     sessions: RwLock<SessionsFile>,
+    /// Identity of `sessions.json` when memory was last replaced from disk.
+    sessions_loaded_id: tokio::sync::Mutex<Option<SessionsFileId>>,
+    /// Set when rename succeeded but parent-dir sync failed — retry must re-persist
+    /// before treating an absent token as a durable verified miss.
+    sessions_dir_sync_pending: tokio::sync::Mutex<bool>,
+    /// Serializes sessions.json reload / mint / revoke within one process.
+    sessions_io: tokio::sync::Mutex<()>,
     /// Serializes read-modify-write for per-user workspace blobs (multi-device PUT safety).
     workspace_lock: tokio::sync::Mutex<()>,
+}
+
+/// Cross-replica exclusive lock for shared `sessions.json` (PVC / multi-pod).
+struct SessionsFileLock {
+    file: std::fs::File,
+}
+
+impl SessionsFileLock {
+    /// Non-blocking try; returns `Ok(None)` when another process holds the lock.
+    fn try_acquire(root: &Path) -> anyhow::Result<Option<Self>> {
+        let path = root.join("sessions.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("open sessions.lock: {e}"))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Ok(None);
+        }
+        Err(anyhow::anyhow!("flock sessions.lock: {err}"))
+    }
+
+    /// Acquire without parking a Tokio worker on a blocking `LOCK_EX` wait.
+    async fn acquire_async(root: PathBuf) -> anyhow::Result<Self> {
+        for attempt in 0..120u32 {
+            let root_try = root.clone();
+            let got = tokio::task::spawn_blocking(move || Self::try_acquire(&root_try))
+                .await
+                .map_err(|e| anyhow::anyhow!("sessions.lock join: {e}"))??;
+            if let Some(lock) = got {
+                return Ok(lock);
+            }
+            let delay_ms = 5 + u64::from(attempt.min(40));
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        anyhow::bail!("timeout waiting for sessions.lock")
+    }
+}
+
+impl Drop for SessionsFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 impl UserStore {
     pub async fn open(root: PathBuf) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(&root).await?;
         let users = load_users(&root).await?;
+        // One flock covers map + file id so a peer revoke cannot desync freshness.
+        let file_lock = SessionsFileLock::acquire_async(root.clone()).await?;
         let sessions = load_sessions(&root).await?;
+        let loaded_id = sessions_file_id(&root).await?;
+        let pending_on_disk = sessions_dir_sync_pending_on_disk(&root).await?;
         let store = Self {
-            root,
+            root: root.clone(),
             users: RwLock::new(users),
             sessions: RwLock::new(sessions),
+            sessions_loaded_id: tokio::sync::Mutex::new(loaded_id),
+            sessions_dir_sync_pending: tokio::sync::Mutex::new(pending_on_disk),
+            sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         };
+        // Complete a peer's interrupted rename durability before serving traffic.
+        if pending_on_disk {
+            store.persist_sessions_holding_lock(file_lock).await?;
+        } else {
+            drop(file_lock);
+        }
         store.ensure_bootstrap_admins().await?;
         Ok(store)
+    }
+
+    fn sessions_dir_sync_marker_path(&self) -> PathBuf {
+        sessions_dir_sync_marker(&self.root)
+    }
+
+    /// In-memory flag or on-disk marker (visible to peer replicas / after cancel).
+    /// `Err` = marker metadata unavailable (fail closed — do not report verified miss).
+    async fn sessions_repair_pending(&self) -> anyhow::Result<bool> {
+        if *self.sessions_dir_sync_pending.lock().await {
+            return Ok(true);
+        }
+        sessions_dir_sync_pending_on_disk(&self.root).await
+    }
+
+    fn auth_user_from_session(rec: &SessionRecord) -> AuthUser {
+        AuthUser {
+            username: rec.username.clone(),
+            role: rec.role.clone(),
+            display_name: if rec.display_name.is_empty() {
+                rec.username.clone()
+            } else {
+                rec.display_name.clone()
+            },
+            kind: AuthKind::Session,
+        }
+    }
+
+    fn sessions_path(&self) -> PathBuf {
+        self.root.join("sessions.json")
+    }
+
+    /// Replace in-memory sessions with the on-disk map (disk is authoritative).
+    /// Call only while holding `sessions_io` and preferably `SessionsFileLock`.
+    async fn replace_sessions_from_disk(&self) -> anyhow::Result<()> {
+        let disk = load_sessions(&self.root).await?;
+        let id = sessions_file_id(&self.root).await?;
+        {
+            let mut sessions = self.sessions.write().await;
+            *sessions = disk;
+        }
+        *self.sessions_loaded_id.lock().await = id;
+        Ok(())
+    }
+
+    /// `Ok(true)` = on-disk generation differs from the loaded snapshot (reload).
+    /// `Err` = cannot stat the file (caller must fail closed / 503).
+    async fn sessions_disk_changed(&self) -> anyhow::Result<bool> {
+        let disk = sessions_file_id(&self.root).await?;
+        let loaded = *self.sessions_loaded_id.lock().await;
+        Ok(match (loaded, disk) {
+            (Some(a), Some(b)) => a != b,
+            (None, None) => false,
+            _ => true,
+        })
     }
 
     async fn ensure_bootstrap_admins(&self) -> anyhow::Result<()> {
@@ -316,13 +462,25 @@ impl UserStore {
         drop(file);
         if removed {
             self.persist_users().await?;
-            // Drop sessions for that user
-            let mut sessions = self.sessions.write().await;
-            sessions.sessions.retain(|_, s| s.username != key);
-            drop(sessions);
-            self.persist_sessions().await?;
         }
+        // Session cleanup is always attempted so a prior partial delete can retry
+        // after the user record is already gone.
+        self.purge_user_sessions(&key).await?;
         Ok(removed)
+    }
+
+    /// Disk-authoritative remove of every session for `username`.
+    async fn purge_user_sessions(&self, username: &str) -> anyhow::Result<()> {
+        let _io = self.sessions_io.lock().await;
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
+        {
+            let mut sessions = self.sessions.write().await;
+            // Force reload if persist fails or the request is cancelled mid-write.
+            *self.sessions_loaded_id.lock().await = None;
+            sessions.sessions.retain(|_, s| s.username != username);
+        }
+        self.persist_sessions_holding_lock(file_lock).await
     }
 
     pub async fn mint_session(&self, user: &UserRecord) -> anyhow::Result<String> {
@@ -337,37 +495,162 @@ impl UserStore {
             display_name: user.display_name.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
+        // Cross-replica flock + disk replace before write so peers cannot clobber
+        // or resurrect revoked sessions from stale memory.
+        // Rollout: drain pre-lock writers before this build mints (see README
+        // "Multi-replica sessions / rollout") — old pods still overwrite without flock.
+        let _io = self.sessions_io.lock().await;
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
         {
             let mut sessions = self.sessions.write().await;
+            // Force reload if persist fails or the request is cancelled mid-write.
+            *self.sessions_loaded_id.lock().await = None;
             sessions.sessions.insert(token.clone(), rec);
         }
-        self.persist_sessions().await?;
+        self.persist_sessions_holding_lock(file_lock).await?;
         Ok(token)
     }
 
-    pub async fn revoke_session(&self, token: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        let removed = sessions.sessions.remove(token.trim()).is_some();
-        drop(sessions);
-        if removed {
-            let _ = self.persist_sessions().await;
+    /// `Ok(true)` = on-disk generation still matches `loaded_id` and that id was not
+    /// invalidated in-process. Used by resolve/revoke fast paths.
+    async fn sessions_generation_stable(
+        &self,
+        loaded_id: Option<SessionsFileId>,
+    ) -> anyhow::Result<bool> {
+        let disk_id = sessions_file_id(&self.root).await?;
+        let generation_unchanged = match (loaded_id, disk_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !generation_unchanged {
+            return Ok(false);
         }
-        removed
+        // Failed/cancelled persist clears `sessions_loaded_id` before rename.
+        let loaded_now = *self.sessions_loaded_id.lock().await;
+        Ok(loaded_now == loaded_id)
     }
 
-    pub async fn resolve_session(&self, token: &str) -> Option<AuthUser> {
-        let sessions = self.sessions.read().await;
-        let rec = sessions.sessions.get(token.trim())?;
-        Some(AuthUser {
-            username: rec.username.clone(),
-            role: rec.role.clone(),
-            display_name: if rec.display_name.is_empty() {
-                rec.username.clone()
+    /// Revoke a session bearer. `Ok(false)` = unknown token; `Err` = store failure
+    /// (caller must not report successful logout).
+    pub async fn revoke_session(&self, token: &str) -> anyhow::Result<bool> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Ok(false);
+        }
+        // Verified miss on a stable generation: no flock / full reload (open-dev
+        // logout of unknown s_… tokens must not contend with SSO mint). Skip only
+        // when rename+dir-sync durability is confirmed (no repair marker/flag).
+        {
+            // Snapshot token/id first, then repair flag — so a failed persist that
+            // sets the flag before publishing a new id cannot race a false miss.
+            let (present, loaded_id) = {
+                let sessions = self.sessions.read().await;
+                let present = sessions.sessions.contains_key(tok);
+                let loaded_id = *self.sessions_loaded_id.lock().await;
+                (present, loaded_id)
+            };
+            let pending = self.sessions_repair_pending().await?;
+            if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
+                return Ok(false);
+            }
+        }
+        let _io = self.sessions_io.lock().await;
+        // After the replica mutex, recheck: a peer/reload may already show a
+        // verified miss for this generation (avoids thundering flock on open-dev).
+        {
+            let (present, loaded_id) = {
+                let sessions = self.sessions.read().await;
+                let present = sessions.sessions.contains_key(tok);
+                let loaded_id = *self.sessions_loaded_id.lock().await;
+                (present, loaded_id)
+            };
+            let pending = self.sessions_repair_pending().await?;
+            if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
+                return Ok(false);
+            }
+        }
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
+        let removed = {
+            let mut sessions = self.sessions.write().await;
+            if !sessions.sessions.contains_key(tok) {
+                false
             } else {
-                rec.display_name.clone()
-            },
-            kind: AuthKind::Session,
-        })
+                // Invalidate generation *before* mutating memory so a cancelled
+                // request cannot leave a verified-miss against an unchanged disk id
+                // while peers still accept the bearer.
+                *self.sessions_loaded_id.lock().await = None;
+                sessions.sessions.remove(tok);
+                true
+            }
+        };
+        let pending = self.sessions_repair_pending().await?;
+        // Absent after reload still re-persists when durability repair is owed
+        // (local flag or peer-visible on-disk marker).
+        if removed || pending {
+            self.persist_sessions_holding_lock(file_lock).await?;
+        }
+        Ok(removed)
+    }
+
+    /// Snapshot memory hit + loaded generation under the read lock, then compare to
+    /// disk without holding that lock across metadata I/O. If the loaded id was
+    /// cleared/changed while we stated (failed mutate), force the reload path.
+    async fn resolve_session_fast_path(
+        &self,
+        tok: &str,
+    ) -> anyhow::Result<Option<Option<AuthUser>>> {
+        let (present, loaded_id) = {
+            let sessions = self.sessions.read().await;
+            let present = sessions.sessions.get(tok).cloned();
+            let loaded_id = *self.sessions_loaded_id.lock().await;
+            (present, loaded_id)
+        };
+        if !self.sessions_generation_stable(loaded_id).await? {
+            return Ok(None);
+        }
+        Ok(Some(
+            present.map(|rec| Self::auth_user_from_session(&rec)),
+        ))
+    }
+
+    /// Resolve a human session bearer.
+    /// `Ok(None)` = verified miss (401). `Err` = store unavailable (503 — do not wipe client bearer).
+    pub async fn resolve_session(&self, token: &str) -> anyhow::Result<Option<AuthUser>> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Ok(None);
+        }
+        // Machine tokens and garbage bearers must not hammer shared sessions I/O
+        // (no metadata lookup / flock). Session-shaped tokens only below.
+        let looks_like_session = tok.starts_with("s_") && tok.len() > 3;
+        if !looks_like_session {
+            let sessions = self.sessions.read().await;
+            return Ok(sessions
+                .sessions
+                .get(tok)
+                .map(Self::auth_user_from_session));
+        }
+
+        if let Some(answer) = self.resolve_session_fast_path(tok).await? {
+            return Ok(answer);
+        }
+        // Authentik SSO often mints on one API pod while the next `/v1/*` lands on
+        // another. Reload shared sessions.json under flock before rejecting.
+        let _io = self.sessions_io.lock().await;
+        if let Some(answer) = self.resolve_session_fast_path(tok).await? {
+            return Ok(answer);
+        }
+        let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
+        self.replace_sessions_from_disk().await?;
+        drop(file_lock);
+        let sessions = self.sessions.read().await;
+        Ok(sessions
+            .sessions
+            .get(tok)
+            .map(Self::auth_user_from_session))
     }
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
@@ -488,12 +771,155 @@ impl UserStore {
         Ok(())
     }
 
-    async fn persist_sessions(&self) -> anyhow::Result<()> {
-        let file = self.sessions.read().await;
-        let raw = serde_json::to_vec_pretty(&*file)?;
-        tokio::fs::write(self.root.join("sessions.json"), raw).await?;
-        Ok(())
+    /// Persist while transferring ownership of `file_lock` into a blocking task so a
+    /// cancelled request cannot unlock before rename finishes.
+    async fn persist_sessions_holding_lock(
+        &self,
+        file_lock: SessionsFileLock,
+    ) -> anyhow::Result<()> {
+        let raw = {
+            let file = self.sessions.read().await;
+            serde_json::to_vec_pretty(&*file)?
+        };
+        let path = self.sessions_path();
+        let marker = self.sessions_dir_sync_marker_path();
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        // In-memory + on-disk repair owed before dispatch so cancellation cannot
+        // drop bookkeeping after rename but before this future observes the result.
+        *self.sessions_dir_sync_pending.lock().await = true;
+        let join = tokio::task::spawn_blocking(move || {
+            let _held = file_lock;
+            write_sessions_atomic(&path, &tmp, &raw, &marker)?;
+            sessions_file_id_sync(&path)
+        });
+        match join.await {
+            Ok(Ok(id)) => {
+                *self.sessions_loaded_id.lock().await = id;
+                *self.sessions_dir_sync_pending.lock().await = false;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                // Rename may already be visible; marker stays until a successful sync.
+                *self.sessions_loaded_id.lock().await = None;
+                *self.sessions_dir_sync_pending.lock().await = true;
+                Err(e)
+            }
+            Err(join_err) => {
+                // Cancelled/panicked await: trust on-disk marker (blocking task owns it).
+                *self.sessions_loaded_id.lock().await = None;
+                *self.sessions_dir_sync_pending.lock().await =
+                    sessions_dir_sync_pending_on_disk(&self.root).await.unwrap_or(true);
+                Err(anyhow::anyhow!("sessions persist join: {join_err}"))
+            }
+        }
     }
+}
+
+fn sessions_dir_sync_marker(root: &Path) -> PathBuf {
+    root.join("sessions.dirsync.pending")
+}
+
+/// Off shared-volume metadata to a blocking thread (same pattern as `sessions_file_id`).
+async fn sessions_dir_sync_pending_on_disk(root: &Path) -> anyhow::Result<bool> {
+    let marker = sessions_dir_sync_marker(root);
+    tokio::task::spawn_blocking(move || {
+        marker
+            .try_exists()
+            .map_err(|e| anyhow::anyhow!("stat sessions.dirsync.pending: {e}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("sessions.dirsync.pending stat join: {e}"))?
+}
+
+fn mark_sessions_dir_sync_pending(marker: &Path) -> anyhow::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(marker)
+        .map_err(|e| anyhow::anyhow!("create sessions.dirsync.pending: {e}"))?;
+    Ok(())
+}
+
+fn clear_sessions_dir_sync_pending(marker: &Path) {
+    let _ = std::fs::remove_file(marker);
+}
+
+fn write_sessions_atomic(
+    path: &Path,
+    tmp: &Path,
+    raw: &[u8],
+    dir_sync_marker: &Path,
+) -> anyhow::Result<()> {
+    // Owner-only mode: do not inherit a permissive umask onto bearer tokens.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+        .map_err(|e| anyhow::anyhow!("create sessions tmp: {e}"))?;
+    struct TmpGuard<'a>(&'a Path, bool);
+    impl Drop for TmpGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let mut guard = TmpGuard(tmp, true);
+    f.write_all(raw)
+        .map_err(|e| anyhow::anyhow!("write sessions tmp: {e}"))?;
+    f.sync_all()
+        .map_err(|e| anyhow::anyhow!("sync sessions tmp: {e}"))?;
+    drop(f);
+    // Marker before rename: peers/retries know durability repair is owed even if
+    // this task is abandoned after rename and before dir sync completes.
+    mark_sessions_dir_sync_pending(dir_sync_marker)?;
+    std::fs::rename(tmp, path).map_err(|e| anyhow::anyhow!("rename sessions.json: {e}"))?;
+    guard.1 = false;
+    // Durability of the rename requires syncing the parent directory.
+    if let Some(parent) = path.parent() {
+        let dir = OpenOptions::new()
+            .read(true)
+            .open(parent)
+            .map_err(|e| anyhow::anyhow!("open sessions dir for sync: {e}"))?;
+        dir.sync_all()
+            .map_err(|e| anyhow::anyhow!("sync sessions dir (rename durability unconfirmed): {e}"))?;
+    }
+    clear_sessions_dir_sync_pending(dir_sync_marker);
+    Ok(())
+}
+
+fn sessions_file_id_from_meta(meta: &std::fs::Metadata) -> anyhow::Result<SessionsFileId> {
+    let mtime = meta
+        .modified()
+        .map_err(|e| anyhow::anyhow!("sessions.json mtime: {e}"))?;
+    Ok(SessionsFileId {
+        mtime,
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn sessions_file_id_sync(path: &Path) -> anyhow::Result<Option<SessionsFileId>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(sessions_file_id_from_meta(&meta)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("stat sessions.json: {e}")),
+    }
+}
+
+/// `Ok(None)` = confirmed absent. Other metadata failures propagate (503 path).
+async fn sessions_file_id(root: &Path) -> anyhow::Result<Option<SessionsFileId>> {
+    let path = root.join("sessions.json");
+    tokio::task::spawn_blocking(move || sessions_file_id_sync(&path))
+        .await
+        .map_err(|e| anyhow::anyhow!("sessions.json stat join: {e}"))?
 }
 
 fn normalize_username(raw: &str) -> String {
@@ -519,11 +945,16 @@ async fn load_users(root: &Path) -> anyhow::Result<UsersFile> {
 
 async fn load_sessions(root: &Path) -> anyhow::Result<SessionsFile> {
     let path = root.join("sessions.json");
-    if !path.exists() {
-        return Ok(SessionsFile::default());
+    match tokio::fs::read(&path).await {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "decode sessions.json ({path}): {e} — refuse to start/auth against a malformed shared session snapshot; validate or quarantine before cutover (see README Multi-replica sessions / rollout)",
+                path = path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionsFile::default()),
+        Err(e) => Err(e.into()),
     }
-    let raw = tokio::fs::read(path).await?;
-    Ok(serde_json::from_slice(&raw).unwrap_or_default())
 }
 
 /// Default users dir: sibling of secrets file (`…/users`).
@@ -701,5 +1132,175 @@ mod tests {
     #[test]
     fn empty_if_match_is_invalid_precondition() {
         assert!(parse_workspace_if_match("").is_err());
+    }
+
+    fn empty_peer_store(root: PathBuf) -> UserStore {
+        UserStore {
+            root,
+            users: RwLock::new(UsersFile::default()),
+            sessions: RwLock::new(SessionsFile::default()),
+            sessions_loaded_id: tokio::sync::Mutex::new(None),
+            sessions_dir_sync_pending: tokio::sync::Mutex::new(false),
+            sessions_io: tokio::sync::Mutex::new(()),
+            workspace_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[test]
+    fn sessions_file_id_treats_inode_as_generation() {
+        let base = SessionsFileId {
+            mtime: SystemTime::UNIX_EPOCH,
+            len: 128,
+            dev: 1,
+            ino: 10,
+        };
+        let same_mtime_new_inode = SessionsFileId { ino: 11, ..base };
+        assert_ne!(
+            base, same_mtime_new_inode,
+            "atomic replace must not look unchanged when only inode differs"
+        );
+        assert_eq!(base, SessionsFileId { ..base });
+    }
+
+    #[tokio::test]
+    async fn resolve_session_verified_miss_without_disk_change() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-miss-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = store
+            .upsert_user("example-sso", Some(ROLE_USER), Some("Example SSO"))
+            .await
+            .expect("upsert");
+        let _ = store.mint_session(&user).await.expect("mint");
+
+        // Unknown session-shaped bearer must be a verified miss while mtime matches.
+        assert!(store
+            .resolve_session("s_deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+            .await
+            .expect("resolve")
+            .is_none());
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn resolve_session_reloads_peer_mint_from_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-reload-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store_a = UserStore::open(root.clone()).await.expect("open store a");
+        let user = store_a
+            .upsert_user("example-sso", Some(ROLE_USER), Some("Example SSO"))
+            .await
+            .expect("upsert");
+        let token = store_a.mint_session(&user).await.expect("mint on a");
+
+        // Simulate another API replica that started before the mint (empty memory).
+        let store_b = empty_peer_store(root.clone());
+        assert!(
+            store_b
+                .resolve_session(&token)
+                .await
+                .expect("resolve")
+                .is_some(),
+            "peer pod must accept a session minted to shared sessions.json"
+        );
+        let me = store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .expect("resolved");
+        assert_eq!(me.username, "example-sso");
+        assert_eq!(me.kind, AuthKind::Session);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn mint_session_merges_peer_disk_before_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-merge-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store_a = UserStore::open(root.clone()).await.expect("open store a");
+        let user_a = store_a
+            .upsert_user("example-a", Some(ROLE_USER), Some("A"))
+            .await
+            .expect("upsert a");
+        let token_a = store_a.mint_session(&user_a).await.expect("mint a");
+
+        // Second replica with stale empty memory must not clobber token_a on mint.
+        let store_b = empty_peer_store(root.clone());
+        let user_b = store_b
+            .upsert_user("example-b", Some(ROLE_USER), Some("B"))
+            .await
+            .expect("upsert b");
+        let token_b = store_b.mint_session(&user_b).await.expect("mint b");
+
+        let disk = load_sessions(&root).await.expect("load disk");
+        assert!(
+            disk.sessions.contains_key(&token_a),
+            "peer mint must keep earlier session on disk"
+        );
+        assert!(disk.sessions.contains_key(&token_b));
+        assert!(store_a
+            .resolve_session(&token_b)
+            .await
+            .expect("resolve")
+            .is_some());
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn revoke_is_not_resurrected_by_peer_mint() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-sessions-revoke-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store_a = UserStore::open(root.clone()).await.expect("open store a");
+        let user = store_a
+            .upsert_user("example-sso", Some(ROLE_USER), Some("Example SSO"))
+            .await
+            .expect("upsert");
+        let token = store_a.mint_session(&user).await.expect("mint");
+
+        let store_b = empty_peer_store(root.clone());
+        assert!(store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_some());
+
+        assert!(store_a.revoke_session(&token).await.expect("revoke"));
+
+        // Peer mint must replace from disk (not insert-only merge) so the
+        // revoked bearer is not written back.
+        let other = store_b
+            .upsert_user("example-other", Some(ROLE_USER), Some("Other"))
+            .await
+            .expect("upsert other");
+        let _ = store_b.mint_session(&other).await.expect("mint other");
+
+        let disk = load_sessions(&root).await.expect("load disk");
+        assert!(
+            !disk.sessions.contains_key(&token),
+            "revoked session must stay off disk after peer mint"
+        );
+        assert!(store_b
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_none());
+        assert!(store_a
+            .resolve_session(&token)
+            .await
+            .expect("resolve")
+            .is_none());
+
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

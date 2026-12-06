@@ -281,9 +281,17 @@ async fn require_api_token(
             req.extensions_mut().insert(user.clone());
             return Ok(users::CURRENT_USER.scope(user, next.run(req)).await);
         }
-        if let Some(session_user) = state.users.resolve_session(tok).await {
-            req.extensions_mut().insert(session_user.clone());
-            return Ok(users::CURRENT_USER.scope(session_user, next.run(req)).await);
+        match state.users.resolve_session(tok).await {
+            Ok(Some(session_user)) => {
+                req.extensions_mut().insert(session_user.clone());
+                return Ok(users::CURRENT_USER.scope(session_user, next.run(req)).await);
+            }
+            Ok(None) => {}
+            // Store unavailable — 503 so freya-web keeps the bearer (not a confirmed 401).
+            Err(e) => {
+                tracing::error!(error = %e, "session store unavailable during bearer resolve");
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
     }
 
