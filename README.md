@@ -85,8 +85,16 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 - **Pre-cutover validation:** this build **fails closed** on a malformed `sessions.json` (startup and auth refuse to treat decode errors as an empty map). Before bringing new replicas online, from a shell with the shared volume mounted:
 
   ```bash
-  # must print valid JSON object; empty `{}` / `{"sessions":{}}` is fine
-  python3 -c 'import json,sys; json.load(open(sys.argv[1])); print("ok")' "$FREYA_USERS_DIR/sessions.json"
+  # must decode as object with a map-shaped "sessions" field (matches UserStore)
+  python3 -c '
+  import json,sys
+  p=sys.argv[1]
+  d=json.load(open(p))
+  assert isinstance(d, dict), "root must be object"
+  s=d.get("sessions", {})
+  assert isinstance(s, dict), "sessions must be object/map"
+  print("ok")
+  ' "$FREYA_USERS_DIR/sessions.json"
   ```
 
   If decode fails (truncated write from a killed legacy pod), **quarantine** then continue with an empty map so pods can start; users re-auth via Authentik:

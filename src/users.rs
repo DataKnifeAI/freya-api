@@ -218,6 +218,9 @@ pub struct UserStore {
     sessions: RwLock<SessionsFile>,
     /// Identity of `sessions.json` when memory was last replaced from disk.
     sessions_loaded_id: tokio::sync::Mutex<Option<SessionsFileId>>,
+    /// Set when rename succeeded but parent-dir sync failed — retry must re-persist
+    /// before treating an absent token as a durable verified miss.
+    sessions_dir_sync_pending: tokio::sync::Mutex<bool>,
     /// Serializes sessions.json reload / mint / revoke within one process.
     sessions_io: tokio::sync::Mutex<()>,
     /// Serializes read-modify-write for per-user workspace blobs (multi-device PUT safety).
@@ -294,6 +297,7 @@ impl UserStore {
             users: RwLock::new(users),
             sessions: RwLock::new(sessions),
             sessions_loaded_id: tokio::sync::Mutex::new(loaded_id),
+            sessions_dir_sync_pending: tokio::sync::Mutex::new(false),
             sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         };
@@ -517,15 +521,17 @@ impl UserStore {
             return Ok(false);
         }
         // Verified miss on a stable generation: no flock / full reload (open-dev
-        // logout of unknown s_… tokens must not contend with SSO mint).
+        // logout of unknown s_… tokens must not contend with SSO mint). Skip only
+        // when a prior rename+dir-sync completed (no pending durability repair).
         {
+            let pending = *self.sessions_dir_sync_pending.lock().await;
             let (present, loaded_id) = {
                 let sessions = self.sessions.read().await;
                 let present = sessions.sessions.contains_key(tok);
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
-            if !present && self.sessions_generation_stable(loaded_id).await? {
+            if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
         }
@@ -533,13 +539,14 @@ impl UserStore {
         // After the replica mutex, recheck: a peer/reload may already show a
         // verified miss for this generation (avoids thundering flock on open-dev).
         {
+            let pending = *self.sessions_dir_sync_pending.lock().await;
             let (present, loaded_id) = {
                 let sessions = self.sessions.read().await;
                 let present = sessions.sessions.contains_key(tok);
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
-            if !present && self.sessions_generation_stable(loaded_id).await? {
+            if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
         }
@@ -558,7 +565,10 @@ impl UserStore {
                 true
             }
         };
-        if removed {
+        let pending = *self.sessions_dir_sync_pending.lock().await;
+        // Absent after reload still re-persists when a prior dir sync failed so a
+        // retried logout cannot report success before the snapshot is durable.
+        if removed || pending {
             self.persist_sessions_holding_lock(file_lock).await?;
         }
         Ok(removed)
@@ -760,11 +770,19 @@ impl UserStore {
             write_sessions_atomic(&path, &tmp, &raw)?;
             sessions_file_id_sync(&path)
         });
-        let id = join
-            .await
-            .map_err(|e| anyhow::anyhow!("sessions persist join: {e}"))??;
-        *self.sessions_loaded_id.lock().await = id;
-        Ok(())
+        match join.await.map_err(|e| anyhow::anyhow!("sessions persist join: {e}"))? {
+            Ok(id) => {
+                *self.sessions_loaded_id.lock().await = id;
+                *self.sessions_dir_sync_pending.lock().await = false;
+                Ok(())
+            }
+            Err(e) => {
+                // Rename may already be visible; force reload + re-persist on retry.
+                *self.sessions_loaded_id.lock().await = None;
+                *self.sessions_dir_sync_pending.lock().await = true;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1050,6 +1068,7 @@ mod tests {
             users: RwLock::new(UsersFile::default()),
             sessions: RwLock::new(SessionsFile::default()),
             sessions_loaded_id: tokio::sync::Mutex::new(None),
+            sessions_dir_sync_pending: tokio::sync::Mutex::new(false),
             sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         }
