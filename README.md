@@ -85,14 +85,17 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 - **Pre-cutover validation:** this build **fails closed** on a malformed `sessions.json` (startup and auth refuse to treat decode errors as an empty map). Before bringing new replicas online, from a shell with the shared volume mounted:
 
   ```bash
-  # must decode as object with a map-shaped "sessions" field (matches UserStore)
+  # must match UserStore: object with map-shaped sessions; each record needs string username/role
   python3 -c '
   import json,sys
-  p=sys.argv[1]
-  d=json.load(open(p))
+  d=json.load(open(sys.argv[1]))
   assert isinstance(d, dict), "root must be object"
   s=d.get("sessions", {})
   assert isinstance(s, dict), "sessions must be object/map"
+  for k,v in s.items():
+    assert isinstance(v, dict), f"session {k} must be object"
+    for f in ("username","role"):
+      assert isinstance(v.get(f), str) and v.get(f), f"session {k} missing string {f}"
   print("ok")
   ' "$FREYA_USERS_DIR/sessions.json"
   ```
@@ -101,8 +104,11 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 
   ```bash
   mv "$FREYA_USERS_DIR/sessions.json" "$FREYA_USERS_DIR/sessions.json.bad.$(date +%s)"
+  rm -f "$FREYA_USERS_DIR/sessions.dirsync.pending"
   # optional: echo '{"sessions":{}}' > "$FREYA_USERS_DIR/sessions.json"
   ```
+
+  An interrupted rename leaves `sessions.dirsync.pending` on the shared volume; new pods re-persist under flock at startup until parent-dir sync succeeds.
 
 - After cutover: Authentik → Studio (or guidelines), not login; `freya.apiToken` stays `s_…`; `GET /v1/auth/me` returns 200.
 

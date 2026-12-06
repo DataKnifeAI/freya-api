@@ -288,21 +288,39 @@ impl UserStore {
         tokio::fs::create_dir_all(&root).await?;
         let users = load_users(&root).await?;
         // One flock covers map + file id so a peer revoke cannot desync freshness.
-        let _file = SessionsFileLock::acquire_async(root.clone()).await?;
+        let file_lock = SessionsFileLock::acquire_async(root.clone()).await?;
         let sessions = load_sessions(&root).await?;
         let loaded_id = sessions_file_id(&root).await?;
-        drop(_file);
+        let pending_on_disk = sessions_dir_sync_pending_on_disk(&root);
         let store = Self {
-            root,
+            root: root.clone(),
             users: RwLock::new(users),
             sessions: RwLock::new(sessions),
             sessions_loaded_id: tokio::sync::Mutex::new(loaded_id),
-            sessions_dir_sync_pending: tokio::sync::Mutex::new(false),
+            sessions_dir_sync_pending: tokio::sync::Mutex::new(pending_on_disk),
             sessions_io: tokio::sync::Mutex::new(()),
             workspace_lock: tokio::sync::Mutex::new(()),
         };
+        // Complete a peer's interrupted rename durability before serving traffic.
+        if pending_on_disk {
+            store.persist_sessions_holding_lock(file_lock).await?;
+        } else {
+            drop(file_lock);
+        }
         store.ensure_bootstrap_admins().await?;
         Ok(store)
+    }
+
+    fn sessions_dir_sync_marker_path(&self) -> PathBuf {
+        sessions_dir_sync_marker(&self.root)
+    }
+
+    /// In-memory flag or on-disk marker (visible to peer replicas / after cancel).
+    async fn sessions_repair_pending(&self) -> bool {
+        if *self.sessions_dir_sync_pending.lock().await {
+            return true;
+        }
+        sessions_dir_sync_pending_on_disk(&self.root)
     }
 
     fn auth_user_from_session(rec: &SessionRecord) -> AuthUser {
@@ -522,15 +540,17 @@ impl UserStore {
         }
         // Verified miss on a stable generation: no flock / full reload (open-dev
         // logout of unknown s_… tokens must not contend with SSO mint). Skip only
-        // when a prior rename+dir-sync completed (no pending durability repair).
+        // when rename+dir-sync durability is confirmed (no repair marker/flag).
         {
-            let pending = *self.sessions_dir_sync_pending.lock().await;
+            // Snapshot token/id first, then repair flag — so a failed persist that
+            // sets the flag before publishing a new id cannot race a false miss.
             let (present, loaded_id) = {
                 let sessions = self.sessions.read().await;
                 let present = sessions.sessions.contains_key(tok);
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
+            let pending = self.sessions_repair_pending().await;
             if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
@@ -539,13 +559,13 @@ impl UserStore {
         // After the replica mutex, recheck: a peer/reload may already show a
         // verified miss for this generation (avoids thundering flock on open-dev).
         {
-            let pending = *self.sessions_dir_sync_pending.lock().await;
             let (present, loaded_id) = {
                 let sessions = self.sessions.read().await;
                 let present = sessions.sessions.contains_key(tok);
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
+            let pending = self.sessions_repair_pending().await;
             if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
@@ -565,9 +585,9 @@ impl UserStore {
                 true
             }
         };
-        let pending = *self.sessions_dir_sync_pending.lock().await;
-        // Absent after reload still re-persists when a prior dir sync failed so a
-        // retried logout cannot report success before the snapshot is durable.
+        let pending = self.sessions_repair_pending().await;
+        // Absent after reload still re-persists when durability repair is owed
+        // (local flag or peer-visible on-disk marker).
         if removed || pending {
             self.persist_sessions_holding_lock(file_lock).await?;
         }
@@ -761,32 +781,71 @@ impl UserStore {
             serde_json::to_vec_pretty(&*file)?
         };
         let path = self.sessions_path();
+        let marker = self.sessions_dir_sync_marker_path();
         let tmp = path.with_extension(format!(
             "json.tmp.{}",
             uuid::Uuid::new_v4().simple()
         ));
+        // In-memory + on-disk repair owed before dispatch so cancellation cannot
+        // drop bookkeeping after rename but before this future observes the result.
+        *self.sessions_dir_sync_pending.lock().await = true;
         let join = tokio::task::spawn_blocking(move || {
             let _held = file_lock;
-            write_sessions_atomic(&path, &tmp, &raw)?;
+            write_sessions_atomic(&path, &tmp, &raw, &marker)?;
             sessions_file_id_sync(&path)
         });
-        match join.await.map_err(|e| anyhow::anyhow!("sessions persist join: {e}"))? {
-            Ok(id) => {
+        match join.await {
+            Ok(Ok(id)) => {
                 *self.sessions_loaded_id.lock().await = id;
                 *self.sessions_dir_sync_pending.lock().await = false;
                 Ok(())
             }
-            Err(e) => {
-                // Rename may already be visible; force reload + re-persist on retry.
+            Ok(Err(e)) => {
+                // Rename may already be visible; marker stays until a successful sync.
                 *self.sessions_loaded_id.lock().await = None;
                 *self.sessions_dir_sync_pending.lock().await = true;
                 Err(e)
+            }
+            Err(join_err) => {
+                // Cancelled/panicked await: trust on-disk marker (blocking task owns it).
+                *self.sessions_loaded_id.lock().await = None;
+                *self.sessions_dir_sync_pending.lock().await =
+                    sessions_dir_sync_pending_on_disk(&self.root);
+                Err(anyhow::anyhow!("sessions persist join: {join_err}"))
             }
         }
     }
 }
 
-fn write_sessions_atomic(path: &Path, tmp: &Path, raw: &[u8]) -> anyhow::Result<()> {
+fn sessions_dir_sync_marker(root: &Path) -> PathBuf {
+    root.join("sessions.dirsync.pending")
+}
+
+fn sessions_dir_sync_pending_on_disk(root: &Path) -> bool {
+    sessions_dir_sync_marker(root).exists()
+}
+
+fn mark_sessions_dir_sync_pending(marker: &Path) -> anyhow::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(marker)
+        .map_err(|e| anyhow::anyhow!("create sessions.dirsync.pending: {e}"))?;
+    Ok(())
+}
+
+fn clear_sessions_dir_sync_pending(marker: &Path) {
+    let _ = std::fs::remove_file(marker);
+}
+
+fn write_sessions_atomic(
+    path: &Path,
+    tmp: &Path,
+    raw: &[u8],
+    dir_sync_marker: &Path,
+) -> anyhow::Result<()> {
     // Owner-only mode: do not inherit a permissive umask onto bearer tokens.
     let mut f = OpenOptions::new()
         .write(true)
@@ -808,6 +867,9 @@ fn write_sessions_atomic(path: &Path, tmp: &Path, raw: &[u8]) -> anyhow::Result<
     f.sync_all()
         .map_err(|e| anyhow::anyhow!("sync sessions tmp: {e}"))?;
     drop(f);
+    // Marker before rename: peers/retries know durability repair is owed even if
+    // this task is abandoned after rename and before dir sync completes.
+    mark_sessions_dir_sync_pending(dir_sync_marker)?;
     std::fs::rename(tmp, path).map_err(|e| anyhow::anyhow!("rename sessions.json: {e}"))?;
     guard.1 = false;
     // Durability of the rename requires syncing the parent directory.
@@ -819,6 +881,7 @@ fn write_sessions_atomic(path: &Path, tmp: &Path, raw: &[u8]) -> anyhow::Result<
         dir.sync_all()
             .map_err(|e| anyhow::anyhow!("sync sessions dir (rename durability unconfirmed): {e}"))?;
     }
+    clear_sessions_dir_sync_pending(dir_sync_marker);
     Ok(())
 }
 
