@@ -4,7 +4,7 @@
 
 **Freya automation API** — the Studio brain for [DataKnifeAI](https://dataknife.ai) Freya. Routes natural-language sessions through OpenRouter (chat / assist / cloud generate), talks to the local diffusion worker for GPU stills and GIFs, owns gallery + Civitai install jobs, and serves the versioned **`/v1`** contract that freya-web and freya-mcp consume. This repo builds Harbor image **`library/freya-api`**.
 
-Meta compose/pins and the full stack stay in [freya](https://github.com/DataKnifeAI/freya).
+Meta compose/pins, stack docs, and the channel/compat scaffold live in [freya-web](https://github.com/DataKnifeAI/freya-web) (`deploy/compose/`, `docs/stack/`, `channels/`).
 
 ## What it is
 
@@ -17,13 +17,12 @@ Meta compose/pins and the full stack stay in [freya](https://github.com/DataKnif
 
 | Component | Role vs this API |
 |-----------|------------------|
-| [freya-web](https://github.com/DataKnifeAI/freya-web) | Studio UI — HTTP `/v1/*` (+ `/healthz`) |
+| [freya-web](https://github.com/DataKnifeAI/freya-web) | Studio UI — HTTP `/v1/*` (+ `/healthz`); also hosts Compose pins, stack docs, channels |
 | [freya-mcp](https://github.com/DataKnifeAI/freya-mcp) | Thin Streamable HTTP proxy over the same `/v1` tools |
 | [freya-worker](https://github.com/DataKnifeAI/freya-worker) | GPU facade — API proxies generate / assets / base-model |
 | [freya-operator](https://github.com/DataKnifeAI/freya-operator) | Pins `apiImage` on FreyaStudio; does not live in this repo |
-| [freya](https://github.com/DataKnifeAI/freya) | Meta — Compose pins, compat/channel manifest (FOO-48) |
 
-Compat: treat as **web/mcp ^0.1 require api ^0.1**; **api ^0.1 ↔ worker ^0.1** until the FOO-48 matrix lands in meta.
+Compat: treat as **web/mcp ^0.1 require api ^0.1**; **api ^0.1 ↔ worker ^0.1** until the FOO-48 matrix lands in [freya-web `channels/`](https://github.com/DataKnifeAI/freya-web/tree/main/channels).
 
 ## `/v1` surface (summary)
 
@@ -74,7 +73,7 @@ docker run --rm -p 8080:8080 \
   freya-api:local
 ```
 
-Published image name: **`library/freya-api`** (Harbor). Operator / Compose pin the tag; this repo does not own cluster manifests.
+Published image name: **`library/freya-api`** (Harbor). Operator / [freya-web Compose](https://github.com/DataKnifeAI/freya-web/tree/main/deploy/compose) pin the tag; this repo does not own cluster manifests.
 
 ## Layout
 
