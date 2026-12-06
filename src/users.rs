@@ -88,6 +88,11 @@ pub struct UserWorkspace {
     pub automation_mode: String,
     #[serde(default)]
     pub generate_backend: String,
+    /// Opaque per-user UI prefs (gallery/agent). Clients own the shape; API stores as-is.
+    /// Defaults to null so older stored workspaces without `ui` still deserialize.
+    /// Do not skip-serialize: PUT/GET must round-trip whatever the client sent.
+    #[serde(default)]
+    pub ui: serde_json::Value,
     /// Server-owned optimistic concurrency token. Clients echo via `If-Match` / ETag.
     #[serde(default)]
     pub revision: u64,
@@ -1049,6 +1054,92 @@ mod tests {
             .await
             .expect("If-Match star");
         assert_eq!(star.revision, 3);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_ui_round_trips_through_save_and_load() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-ui-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+
+        let mut ws = example_workspace("example-session-a");
+        ws.ui = json!({
+            "agentFocus": "favorites",
+            "gallery": { "query": "example-query", "sort": "name" }
+        });
+
+        let saved = store
+            .save_workspace(user, &ws, None)
+            .await
+            .expect("save with ui");
+        assert_eq!(saved.ui["agentFocus"], "favorites");
+        assert_eq!(saved.ui["gallery"]["query"], "example-query");
+
+        let loaded = store.load_workspace(user).await;
+        assert_eq!(loaded.ui, ws.ui);
+        assert_eq!(loaded.active_session_id, "example-session-a");
+        assert_eq!(loaded.favorites, ws.favorites);
+
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[test]
+    fn workspace_deserializes_legacy_payload_without_ui() {
+        let raw = json!({
+            "activeSessionId": "example-session-a",
+            "sessions": [{"id": "example-session-a"}],
+            "favorites": [{"id": "example-fav-1"}],
+            "revision": 3
+        });
+        let ws: UserWorkspace = serde_json::from_value(raw).expect("legacy workspace");
+        assert!(ws.ui.is_null(), "missing ui must default to null");
+        assert_eq!(ws.active_session_id, "example-session-a");
+        assert_eq!(ws.revision, 3);
+        assert_eq!(ws.favorites.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_ui_save_leaves_other_fields_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-ui-other-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+
+        let base = example_workspace("example-session-a");
+        let first = store
+            .save_workspace(user, &base, None)
+            .await
+            .expect("initial save");
+        assert!(first.ui.is_null());
+
+        let mut with_ui = store.load_workspace(user).await;
+        let sessions_before = with_ui.sessions.clone();
+        let favorites_before = with_ui.favorites.clone();
+        let active_before = with_ui.active_session_id.clone();
+        with_ui.ui = json!({ "search": { "query": "example-search" } });
+
+        let saved = store
+            .save_workspace(user, &with_ui, Some(&workspace_etag(first.revision)))
+            .await
+            .expect("save ui only");
+        assert_eq!(saved.ui["search"]["query"], "example-search");
+        assert_eq!(saved.active_session_id, active_before);
+        assert_eq!(saved.sessions, sessions_before);
+        assert_eq!(saved.favorites, favorites_before);
+        assert_eq!(saved.revision, first.revision + 1);
+
+        let loaded = store.load_workspace(user).await;
+        assert_eq!(loaded.ui, saved.ui);
+        assert_eq!(loaded.active_session_id, active_before);
+        assert_eq!(loaded.sessions, sessions_before);
+        assert_eq!(loaded.favorites, favorites_before);
 
         let _ = tokio::fs::remove_dir_all(root).await;
     }
