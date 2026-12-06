@@ -556,10 +556,8 @@ pub fn resolve_interview_questions(
     if has_generate_action || flow != Flow::Interview || draft.is_ready_status() {
         return Vec::new();
     }
-    let from_model = filter_questions_excluding_answered(
-        normalize_interview_questions(parsed),
-        draft,
-    );
+    let from_model =
+        filter_questions_excluding_answered(normalize_interview_questions(parsed), draft);
     if !from_model.is_empty() {
         return from_model;
     }
@@ -1003,7 +1001,7 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
             out.loras = loras;
         }
     }
-            if let Some(iv) = patch.get("interview") {
+    if let Some(iv) = patch.get("interview") {
         if let Ok(parsed) = serde_json::from_value::<DraftInterview>(iv.clone()) {
             if !parsed.answered.is_empty() {
                 for a in parsed.answered {
@@ -1874,7 +1872,11 @@ mod tests {
         assert!(out.interview.answered.iter().any(|t| t == "size"));
         assert!(!out.interview.pending.iter().any(|t| t == "size"));
         // Other interview topics from the fresh ask remain open.
-        assert!(out.interview.pending.iter().any(|t| t == "subject" || t == "setting"));
+        assert!(out
+            .interview
+            .pending
+            .iter()
+            .any(|t| t == "subject" || t == "setting"));
     }
 
     #[test]
@@ -1964,14 +1966,14 @@ mod tests {
     fn prompt_for_generate_skips_meta_and_tool_chatter() {
         let mut d = GenerateDraft::default();
         assert!(prompt_for_generate(&d, "I don't see the LoRA being used").is_empty());
-        assert!(prompt_for_generate(&d, "pin the installed example-lora for this session").is_empty());
         assert!(
-            prompt_for_generate(
-                &d,
-                "example character sitting by a window with soft morning light"
-            )
-            .contains("example character")
+            prompt_for_generate(&d, "pin the installed example-lora for this session").is_empty()
         );
+        assert!(prompt_for_generate(
+            &d,
+            "example character sitting by a window with soft morning light"
+        )
+        .contains("example character"));
         d.prompt = "assembled example scene with warm lamp light".into();
         assert_eq!(
             prompt_for_generate(&d, "I don't see the LoRA being used"),

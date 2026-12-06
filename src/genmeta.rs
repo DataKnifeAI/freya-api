@@ -792,11 +792,7 @@ pub fn random_seed() -> i64 {
 
 /// Parse `WIDTHxHEIGHT` (64–2048). Also accepts `*` / `×` as the separator.
 pub fn clean_size_wh(raw: &str) -> Option<String> {
-    let s = raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace('*', "x")
-        .replace('×', "x");
+    let s = raw.trim().to_ascii_lowercase().replace(['*', '×'], "x");
     let (a, b) = s.split_once('x')?;
     let w: u32 = a.trim().parse().ok()?;
     let h: u32 = b.trim().parse().ok()?;

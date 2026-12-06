@@ -685,7 +685,11 @@ impl CivitaiClient {
         }
         let limit = filter.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
         let tag_ids = numeric_tag_ids(filter.tags);
-        let local_filter = filter.query.map(str::trim).filter(|s| !s.is_empty()).is_some()
+        let local_filter = filter
+            .query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
             || filter
                 .tags
                 .iter()
@@ -1687,10 +1691,7 @@ pub fn filter_community_images_by_context(
                     return false;
                 }
             }
-            if !name_tags.is_empty() && !name_tags.iter().any(|t| hay.contains(t)) {
-                return false;
-            }
-            true
+            name_tags.is_empty() || name_tags.iter().any(|t| hay.contains(t))
         })
         .collect()
 }
@@ -2806,7 +2807,10 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, 1);
-        assert_eq!(numeric_tag_ids(&["12".into(), "example-tag".into(), "0".into()]), vec![12]);
+        assert_eq!(
+            numeric_tag_ids(&["12".into(), "example-tag".into(), "0".into()]),
+            vec![12]
+        );
     }
 
     #[test]
@@ -3280,15 +3284,8 @@ mod tests {
         let mature = images_list_url(Some(1001), Some(2002), true, 12, None, None);
         assert!(mature.contains("browsingLevel=31"));
         assert!(!mature.contains("nsfw=true"));
-        let tagged = images_list_url_filtered(
-            Some(1001),
-            Some(2002),
-            false,
-            24,
-            None,
-            None,
-            &[12, 34],
-        );
+        let tagged =
+            images_list_url_filtered(Some(1001), Some(2002), false, 24, None, None, &[12, 34]);
         assert!(tagged.contains("tags=12,34"));
 
         let payload = json!({

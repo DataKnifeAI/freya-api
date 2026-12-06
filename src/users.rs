@@ -107,7 +107,10 @@ impl std::fmt::Display for WorkspaceSaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Conflict { current_revision } => {
-                write!(f, "workspace revision conflict (current {current_revision})")
+                write!(
+                    f,
+                    "workspace revision conflict (current {current_revision})"
+                )
             }
             Self::Other(e) => write!(f, "{e:#}"),
         }
@@ -455,17 +458,26 @@ impl UserStore {
         if key == "admin" || key == "lee" {
             anyhow::bail!("cannot delete bootstrap admin {key}");
         }
-        let mut file = self.users.write().await;
-        let before = file.users.len();
-        file.users.retain(|u| u.username != key);
-        let removed = file.users.len() != before;
-        drop(file);
+        // Drop the in-memory row first so mint_session's delete fence cannot race
+        // a new bearer in after purge. Persist users only after sessions are gone
+        // so a crash mid-delete cannot leave a committed account removal with live
+        // shared-volume bearers.
+        let removed_row = {
+            let mut file = self.users.write().await;
+            let idx = file.users.iter().position(|u| u.username == key);
+            idx.map(|i| file.users.remove(i))
+        };
+        let removed = removed_row.is_some();
+        if let Err(e) = self.purge_user_sessions(&key).await {
+            if let Some(row) = removed_row {
+                let mut file = self.users.write().await;
+                file.users.push(row);
+            }
+            return Err(e);
+        }
         if removed {
             self.persist_users().await?;
         }
-        // Session cleanup is always attempted so a prior partial delete can retry
-        // after the user record is already gone.
-        self.purge_user_sessions(&key).await?;
         Ok(removed)
     }
 
@@ -500,6 +512,14 @@ impl UserStore {
         // Rollout: drain pre-lock writers before this build mints (see README
         // "Multi-replica sessions / rollout") — old pods still overwrite without flock.
         let _io = self.sessions_io.lock().await;
+        // Fence delete↔mint races: a caller may have loaded UserRecord before
+        // delete_user removed the account; refuse once the row is gone.
+        {
+            let file = self.users.read().await;
+            if !file.users.iter().any(|u| u.username == user.username) {
+                anyhow::bail!("cannot mint session for deleted user {}", user.username);
+            }
+        }
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
         self.replace_sessions_from_disk().await?;
         {
@@ -611,9 +631,7 @@ impl UserStore {
         if !self.sessions_generation_stable(loaded_id).await? {
             return Ok(None);
         }
-        Ok(Some(
-            present.map(|rec| Self::auth_user_from_session(&rec)),
-        ))
+        Ok(Some(present.map(|rec| Self::auth_user_from_session(&rec))))
     }
 
     /// Resolve a human session bearer.
@@ -628,10 +646,7 @@ impl UserStore {
         let looks_like_session = tok.starts_with("s_") && tok.len() > 3;
         if !looks_like_session {
             let sessions = self.sessions.read().await;
-            return Ok(sessions
-                .sessions
-                .get(tok)
-                .map(Self::auth_user_from_session));
+            return Ok(sessions.sessions.get(tok).map(Self::auth_user_from_session));
         }
 
         if let Some(answer) = self.resolve_session_fast_path(tok).await? {
@@ -647,10 +662,7 @@ impl UserStore {
         self.replace_sessions_from_disk().await?;
         drop(file_lock);
         let sessions = self.sessions.read().await;
-        Ok(sessions
-            .sessions
-            .get(tok)
-            .map(Self::auth_user_from_session))
+        Ok(sessions.sessions.get(tok).map(Self::auth_user_from_session))
     }
 
     pub async fn load_workspace(&self, username: &str) -> UserWorkspace {
@@ -783,10 +795,7 @@ impl UserStore {
         };
         let path = self.sessions_path();
         let marker = self.sessions_dir_sync_marker_path();
-        let tmp = path.with_extension(format!(
-            "json.tmp.{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
         // In-memory + on-disk repair owed before dispatch so cancellation cannot
         // drop bookkeeping after rename but before this future observes the result.
         *self.sessions_dir_sync_pending.lock().await = true;
@@ -811,7 +820,9 @@ impl UserStore {
                 // Cancelled/panicked await: trust on-disk marker (blocking task owns it).
                 *self.sessions_loaded_id.lock().await = None;
                 *self.sessions_dir_sync_pending.lock().await =
-                    sessions_dir_sync_pending_on_disk(&self.root).await.unwrap_or(true);
+                    sessions_dir_sync_pending_on_disk(&self.root)
+                        .await
+                        .unwrap_or(true);
                 Err(anyhow::anyhow!("sessions persist join: {join_err}"))
             }
         }
@@ -887,8 +898,9 @@ fn write_sessions_atomic(
             .read(true)
             .open(parent)
             .map_err(|e| anyhow::anyhow!("open sessions dir for sync: {e}"))?;
-        dir.sync_all()
-            .map_err(|e| anyhow::anyhow!("sync sessions dir (rename durability unconfirmed): {e}"))?;
+        dir.sync_all().map_err(|e| {
+            anyhow::anyhow!("sync sessions dir (rename durability unconfirmed): {e}")
+        })?;
     }
     clear_sessions_dir_sync_pending(dir_sync_marker);
     Ok(())
@@ -1082,12 +1094,9 @@ mod tests {
             .await
             .expect("mkdir");
         // Corrupt but still contains a prior revision hint so heal must advance past it.
-        tokio::fs::write(
-            &path,
-            br#"{"revision": 7, "sessions": [not-json"#,
-        )
-        .await
-        .expect("write corrupt");
+        tokio::fs::write(&path, br#"{"revision": 7, "sessions": [not-json"#)
+            .await
+            .expect("write corrupt");
 
         let err = store
             .save_workspace(user, &example_workspace("example-session-a"), Some("\"0\""))

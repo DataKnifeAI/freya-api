@@ -291,7 +291,11 @@ fn pick_high_confidence_lora_match<'a>(
     // Near-exact (name/path starts with query, 0.94) beats weaker substring (0.88)
     // when it is strictly best. Tied near-exact hits do not auto-pin.
     if best_score >= 0.94 {
-        return if best_score > second { Some(best) } else { None };
+        return if best_score > second {
+            Some(best)
+        } else {
+            None
+        };
     }
     // Weaker high-confidence (substring-only) only when it is the sole candidate.
     if scored.len() == 1 {
@@ -1427,10 +1431,7 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
             .and_then(|f| f.as_str())
             .and_then(crate::draft::Flow::parse);
         let draft_patch = parsed.get("draftPatch").cloned().filter(|v| v.is_object());
-        let questions = parsed
-            .get("questions")
-            .cloned()
-            .filter(|v| v.is_array());
+        let questions = parsed.get("questions").cloned().filter(|v| v.is_array());
         return ParsedChatPlan {
             reply,
             actions,
@@ -2200,8 +2201,7 @@ async fn execute_chat_action(
             enrich_civitai_images_args(&mut args, pinned);
             let model_id = json_i64(args.get("modelId"));
             let version_id = json_i64(args.get("modelVersionId"));
-            if model_id.filter(|n| *n > 0).is_none() && version_id.filter(|n| *n > 0).is_none()
-            {
+            if model_id.filter(|n| *n > 0).is_none() && version_id.filter(|n| *n > 0).is_none() {
                 return json!({
                     "type": ty,
                     "status": "error",
@@ -4739,10 +4739,7 @@ async fn chat_run(
                     "On it — I’ll make a short series of images.".to_string()
                 };
                 stamp_gen_args(&mut args, &req.message);
-                (
-                    reply,
-                    vec![PlannedAction { action_type, args }],
-                )
+                (reply, vec![PlannedAction { action_type, args }])
             } else {
                 (
                     "I need a scene description before I can run a series.".to_string(),
@@ -4902,7 +4899,7 @@ async fn chat_run(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| crate::draft::normalize_topic_key(s))
+        .map(crate::draft::normalize_topic_key)
         .filter(|s| !s.is_empty());
     if let Some(patch) = converse_draft_patch.as_ref() {
         draft = crate::draft::merge_patch(&draft, patch);
@@ -4946,9 +4943,9 @@ async fn chat_run(
                     // it was not already answered before this turn — otherwise we would
                     // undo a completed interview topic. If the model newly (wrongly)
                     // added it to answered this turn, clear that and restore pending.
-                    let already_answered = answered_before_patch.iter().any(|t| {
-                        crate::draft::normalize_topic_key(t) == key
-                    });
+                    let already_answered = answered_before_patch
+                        .iter()
+                        .any(|t| crate::draft::normalize_topic_key(t) == key);
                     if already_answered {
                         // Keep it completed; do not put it back on pending.
                     } else {
@@ -4960,9 +4957,10 @@ async fn chat_run(
                         {
                             draft.interview.pending.insert(0, key.clone());
                         }
-                        draft.interview.answered.retain(|t| {
-                            crate::draft::normalize_topic_key(t) != key
-                        });
+                        draft
+                            .interview
+                            .answered
+                            .retain(|t| crate::draft::normalize_topic_key(t) != key);
                     }
                 }
             }
@@ -4974,12 +4972,7 @@ async fn chat_run(
     // do not also pop the new pending[0].
     if !draft_applied {
         let advance_pending = explicit_topic.is_none() && !patch_handled_answer;
-        draft = crate::draft::apply_message_with(
-            &draft,
-            &req.message,
-            flow,
-            advance_pending,
-        );
+        draft = crate::draft::apply_message_with(&draft, &req.message, flow, advance_pending);
     }
     if let Some(topic) = explicit_topic.as_deref() {
         crate::draft::mark_topic_answered(&mut draft, topic);
@@ -5280,8 +5273,7 @@ async fn chat_run(
     let mut auto_pinned_name: Option<String> = None;
     let mut proposed_pin_name: Option<String> = None;
     if !req.confirm {
-        if let Some(card) =
-            pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
+        if let Some(card) = pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
         {
             let args = pin_args_from_lookup_card(&card);
             let name = card
@@ -7672,6 +7664,7 @@ async fn studio_inventory(state: &AppState) -> crate::civitai::StudioInventory {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_community_images(
     state: &AppState,
     model_id: Option<i64>,
@@ -8381,10 +8374,9 @@ pub async fn workspace_put(
 ) -> ApiResult<Response> {
     // Absent header → None (legacy LWW). Present but non-UTF8 → empty string so the
     // store treats it as an invalid precondition (412), not an omitted header.
-    let if_match_owned: Option<String> = match headers.get(header::IF_MATCH) {
-        None => None,
-        Some(v) => Some(v.to_str().unwrap_or("").to_string()),
-    };
+    let if_match_owned: Option<String> = headers
+        .get(header::IF_MATCH)
+        .map(|v| v.to_str().unwrap_or("").to_string());
     let users = state.users.clone();
     let username = user.username.clone();
     // Spawn so client disconnect cannot drop the workspace lock mid-write.
@@ -9085,7 +9077,9 @@ mod route_footer_tests {
         assert!(!planned_gen_has_prompt(&json!({})));
         assert!(!planned_gen_has_prompt(&json!({ "prompt": "  " })));
         assert!(!planned_gen_has_prompt(&json!({ "goal": "" })));
-        assert!(planned_gen_has_prompt(&json!({ "prompt": "example scene" })));
+        assert!(planned_gen_has_prompt(
+            &json!({ "prompt": "example scene" })
+        ));
         assert!(planned_gen_has_prompt(&json!({ "goal": "example series" })));
     }
 
@@ -9584,8 +9578,15 @@ mod route_footer_tests {
             json!({ "name": "Foster LoRA", "path": "loras/foster.safetensors", "installed": true }),
             json!({ "name": "Other Foster", "installed": false }),
         ];
-        let note =
-            note_subject_lookup("Happy to help you choose.", "chat", &cards, &[], "", None, None);
+        let note = note_subject_lookup(
+            "Happy to help you choose.",
+            "chat",
+            &cards,
+            &[],
+            "",
+            None,
+            None,
+        );
         let lower = note.to_lowercase();
         assert!(lower.contains("foster lora"));
         assert!(lower.contains("pin"));
@@ -9671,9 +9672,7 @@ mod route_footer_tests {
             json!({ "name": "example-alt", "modelType": "LORA" }),
         ];
         // Query is longer than both stems; both are weak prefix-of-query hits with no gap.
-        assert!(
-            pick_high_confidence_lora_match(&cards, "example-subject-portrait", &[]).is_none()
-        );
+        assert!(pick_high_confidence_lora_match(&cards, "example-subject-portrait", &[]).is_none());
         assert!(lora_match_confidence("example-subject-portrait", &cards[0]) < 0.94);
     }
 
@@ -9746,8 +9745,14 @@ mod route_footer_tests {
             .iter()
             .any(|p| crate::draft::normalize_topic_key(p) == first_before);
         assert!(!patch_recorded_answer);
-        assert!(!first_pending_dropped, "reorder keeps prior first topic in pending");
-        assert_eq!(patched.interview.pending, vec!["framing".to_string(), "mood".to_string()]);
+        assert!(
+            !first_pending_dropped,
+            "reorder keeps prior first topic in pending"
+        );
+        assert_eq!(
+            patched.interview.pending,
+            vec!["framing".to_string(), "mood".to_string()]
+        );
         let next = apply_message_with(&patched, "Calm and soft", Flow::Interview, true);
         assert!(
             next.interview.answered.iter().any(|t| t == "framing"),
@@ -9970,7 +9975,7 @@ mod route_footer_tests {
 
     #[test]
     fn merge_then_apply_does_not_skip_next_pending_topic() {
-        use crate::draft::{apply_message_with, merge_patch, Flow, GenerateDraft, DraftInterview};
+        use crate::draft::{apply_message_with, merge_patch, DraftInterview, Flow, GenerateDraft};
         let base = GenerateDraft {
             status: "interviewing".into(),
             prompt: "example subject standing outdoors".into(),
