@@ -82,6 +82,20 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 
 - **Replicas >1** need that directory on a **shared RWX** volume so every pod sees the same sessions and can take the file lock.
 - **Rolling update:** older builds write `sessions.json` without the lock / disk-merge path. **Drain or stop old freya-api replicas before new pods mint or revoke sessions** (scale to the new Revision / wait for old pods to terminate). Mixing old and new writers on the same file can drop peer-minted sessions and bounce Authentik users back to the login overlay.
+- **Pre-cutover validation:** this build **fails closed** on a malformed `sessions.json` (startup and auth refuse to treat decode errors as an empty map). Before bringing new replicas online, from a shell with the shared volume mounted:
+
+  ```bash
+  # must print valid JSON object; empty `{}` / `{"sessions":{}}` is fine
+  python3 -c 'import json,sys; json.load(open(sys.argv[1])); print("ok")' "$FREYA_USERS_DIR/sessions.json"
+  ```
+
+  If decode fails (truncated write from a killed legacy pod), **quarantine** then continue with an empty map so pods can start; users re-auth via Authentik:
+
+  ```bash
+  mv "$FREYA_USERS_DIR/sessions.json" "$FREYA_USERS_DIR/sessions.json.bad.$(date +%s)"
+  # optional: echo '{"sessions":{}}' > "$FREYA_USERS_DIR/sessions.json"
+  ```
+
 - After cutover: Authentik → Studio (or guidelines), not login; `freya.apiToken` stays `s_…`; `GET /v1/auth/me` returns 200.
 
 ## Layout

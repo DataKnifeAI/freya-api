@@ -530,16 +530,33 @@ impl UserStore {
             }
         }
         let _io = self.sessions_io.lock().await;
+        // After the replica mutex, recheck: a peer/reload may already show a
+        // verified miss for this generation (avoids thundering flock on open-dev).
+        {
+            let (present, loaded_id) = {
+                let sessions = self.sessions.read().await;
+                let present = sessions.sessions.contains_key(tok);
+                let loaded_id = *self.sessions_loaded_id.lock().await;
+                (present, loaded_id)
+            };
+            if !present && self.sessions_generation_stable(loaded_id).await? {
+                return Ok(false);
+            }
+        }
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
         self.replace_sessions_from_disk().await?;
         let removed = {
             let mut sessions = self.sessions.write().await;
-            let removed = sessions.sessions.remove(tok).is_some();
-            if removed {
-                // Force reload if persist fails or the request is cancelled mid-write.
+            if !sessions.sessions.contains_key(tok) {
+                false
+            } else {
+                // Invalidate generation *before* mutating memory so a cancelled
+                // request cannot leave a verified-miss against an unchanged disk id
+                // while peers still accept the bearer.
                 *self.sessions_loaded_id.lock().await = None;
+                sessions.sessions.remove(tok);
+                true
             }
-            removed
         };
         if removed {
             self.persist_sessions_holding_lock(file_lock).await?;
@@ -839,8 +856,12 @@ async fn load_users(root: &Path) -> anyhow::Result<UsersFile> {
 async fn load_sessions(root: &Path) -> anyhow::Result<SessionsFile> {
     let path = root.join("sessions.json");
     match tokio::fs::read(&path).await {
-        Ok(raw) => serde_json::from_slice(&raw)
-            .map_err(|e| anyhow::anyhow!("decode sessions.json: {e}")),
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "decode sessions.json ({path}): {e} — refuse to start/auth against a malformed shared session snapshot; validate or quarantine before cutover (see README Multi-replica sessions / rollout)",
+                path = path.display()
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionsFile::default()),
         Err(e) => Err(e.into()),
     }
