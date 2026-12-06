@@ -291,7 +291,7 @@ impl UserStore {
         let file_lock = SessionsFileLock::acquire_async(root.clone()).await?;
         let sessions = load_sessions(&root).await?;
         let loaded_id = sessions_file_id(&root).await?;
-        let pending_on_disk = sessions_dir_sync_pending_on_disk(&root);
+        let pending_on_disk = sessions_dir_sync_pending_on_disk(&root).await?;
         let store = Self {
             root: root.clone(),
             users: RwLock::new(users),
@@ -316,11 +316,12 @@ impl UserStore {
     }
 
     /// In-memory flag or on-disk marker (visible to peer replicas / after cancel).
-    async fn sessions_repair_pending(&self) -> bool {
+    /// `Err` = marker metadata unavailable (fail closed — do not report verified miss).
+    async fn sessions_repair_pending(&self) -> anyhow::Result<bool> {
         if *self.sessions_dir_sync_pending.lock().await {
-            return true;
+            return Ok(true);
         }
-        sessions_dir_sync_pending_on_disk(&self.root)
+        sessions_dir_sync_pending_on_disk(&self.root).await
     }
 
     fn auth_user_from_session(rec: &SessionRecord) -> AuthUser {
@@ -550,7 +551,7 @@ impl UserStore {
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
-            let pending = self.sessions_repair_pending().await;
+            let pending = self.sessions_repair_pending().await?;
             if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
@@ -565,7 +566,7 @@ impl UserStore {
                 let loaded_id = *self.sessions_loaded_id.lock().await;
                 (present, loaded_id)
             };
-            let pending = self.sessions_repair_pending().await;
+            let pending = self.sessions_repair_pending().await?;
             if !pending && !present && self.sessions_generation_stable(loaded_id).await? {
                 return Ok(false);
             }
@@ -585,7 +586,7 @@ impl UserStore {
                 true
             }
         };
-        let pending = self.sessions_repair_pending().await;
+        let pending = self.sessions_repair_pending().await?;
         // Absent after reload still re-persists when durability repair is owed
         // (local flag or peer-visible on-disk marker).
         if removed || pending {
@@ -810,7 +811,7 @@ impl UserStore {
                 // Cancelled/panicked await: trust on-disk marker (blocking task owns it).
                 *self.sessions_loaded_id.lock().await = None;
                 *self.sessions_dir_sync_pending.lock().await =
-                    sessions_dir_sync_pending_on_disk(&self.root);
+                    sessions_dir_sync_pending_on_disk(&self.root).await.unwrap_or(true);
                 Err(anyhow::anyhow!("sessions persist join: {join_err}"))
             }
         }
@@ -821,8 +822,16 @@ fn sessions_dir_sync_marker(root: &Path) -> PathBuf {
     root.join("sessions.dirsync.pending")
 }
 
-fn sessions_dir_sync_pending_on_disk(root: &Path) -> bool {
-    sessions_dir_sync_marker(root).exists()
+/// Off shared-volume metadata to a blocking thread (same pattern as `sessions_file_id`).
+async fn sessions_dir_sync_pending_on_disk(root: &Path) -> anyhow::Result<bool> {
+    let marker = sessions_dir_sync_marker(root);
+    tokio::task::spawn_blocking(move || {
+        marker
+            .try_exists()
+            .map_err(|e| anyhow::anyhow!("stat sessions.dirsync.pending: {e}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("sessions.dirsync.pending stat join: {e}"))?
 }
 
 fn mark_sessions_dir_sync_pending(marker: &Path) -> anyhow::Result<()> {
