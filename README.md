@@ -84,7 +84,8 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 - **Pre-cutover validation:** this build **fails closed** on a malformed `sessions.json` (startup and auth refuse to treat decode errors as an empty map). Before bringing new replicas online, from a shell with the shared volume mounted:
 
   ```bash
-  # must match UserStore: object with map-shaped sessions; each record needs string username/role
+  # must match UserStore/SessionRecord: map-shaped sessions; string username/role/createdAt;
+  # displayName optional but must be a string when present (serde camelCase).
   python3 -c '
   import json,sys
   d=json.load(open(sys.argv[1]))
@@ -93,8 +94,10 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
   assert isinstance(s, dict), "sessions must be object/map"
   for k,v in s.items():
     assert isinstance(v, dict), f"session {k} must be object"
-    for f in ("username","role"):
+    for f in ("username","role","createdAt"):
       assert isinstance(v.get(f), str) and v.get(f), f"session {k} missing string {f}"
+    if "displayName" in v:
+      assert isinstance(v.get("displayName"), str), f"session {k} displayName must be string"
   print("ok")
   ' "$FREYA_USERS_DIR/sessions.json"
   ```
