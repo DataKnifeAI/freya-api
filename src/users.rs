@@ -489,12 +489,45 @@ impl UserStore {
         Ok(token)
     }
 
+    /// `Ok(true)` = on-disk generation still matches `loaded_id` and that id was not
+    /// invalidated in-process. Used by resolve/revoke fast paths.
+    async fn sessions_generation_stable(
+        &self,
+        loaded_id: Option<SessionsFileId>,
+    ) -> anyhow::Result<bool> {
+        let disk_id = sessions_file_id(&self.root).await?;
+        let generation_unchanged = match (loaded_id, disk_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !generation_unchanged {
+            return Ok(false);
+        }
+        // Failed/cancelled persist clears `sessions_loaded_id` before rename.
+        let loaded_now = *self.sessions_loaded_id.lock().await;
+        Ok(loaded_now == loaded_id)
+    }
+
     /// Revoke a session bearer. `Ok(false)` = unknown token; `Err` = store failure
     /// (caller must not report successful logout).
     pub async fn revoke_session(&self, token: &str) -> anyhow::Result<bool> {
         let tok = token.trim();
         if tok.is_empty() {
             return Ok(false);
+        }
+        // Verified miss on a stable generation: no flock / full reload (open-dev
+        // logout of unknown s_… tokens must not contend with SSO mint).
+        {
+            let (present, loaded_id) = {
+                let sessions = self.sessions.read().await;
+                let present = sessions.sessions.contains_key(tok);
+                let loaded_id = *self.sessions_loaded_id.lock().await;
+                (present, loaded_id)
+            };
+            if !present && self.sessions_generation_stable(loaded_id).await? {
+                return Ok(false);
+            }
         }
         let _io = self.sessions_io.lock().await;
         let file_lock = SessionsFileLock::acquire_async(self.root.clone()).await?;
@@ -527,19 +560,7 @@ impl UserStore {
             let loaded_id = *self.sessions_loaded_id.lock().await;
             (present, loaded_id)
         };
-        let disk_id = sessions_file_id(&self.root).await?;
-        let generation_unchanged = match (loaded_id, disk_id) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => true,
-            _ => false,
-        };
-        if !generation_unchanged {
-            return Ok(None);
-        }
-        // Failed/cancelled persist clears `sessions_loaded_id` before rename; that
-        // must not look like a verified miss/hit against a stale snapshot.
-        let loaded_now = *self.sessions_loaded_id.lock().await;
-        if loaded_now != loaded_id {
+        if !self.sessions_generation_stable(loaded_id).await? {
             return Ok(None);
         }
         Ok(Some(
