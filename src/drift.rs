@@ -153,7 +153,9 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
             .map(|n| subject_overlap(n, declined))
             .unwrap_or(false)
             || subject_overlap(message, declined);
-        if same_declined && !second_new_subject_after_decline(input, declined, new_noun.as_deref())
+        if same_declined
+            && !explicit_fork
+            && !second_new_subject_after_decline(input, declined, new_noun.as_deref())
         {
             return DriftVerdict::Stay;
         }
@@ -197,7 +199,11 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         });
         // Classifier cannot emit a generate prompt. Ties that settle on
         // reference or stay keep the current chat.
-        if tie.intent == "iterate" || tie.intent == "stay" || tie.settling_slot == "reference" {
+        if tie.intent == "iterate"
+            || tie.intent == "stay"
+            || tie.intent == "add-to-scene"
+            || tie.settling_slot == "reference"
+        {
             if !explicit_fork {
                 should_fork = false;
             }
@@ -377,7 +383,11 @@ fn normalize_token(raw: &str) -> String {
 
 fn head_noun(message: &str) -> Option<String> {
     let tokens = content_nouns(message);
-    tokens.into_iter().next()
+    tokens
+        .iter()
+        .find(|w| !ADJECTIVES.contains(&w.as_str()))
+        .cloned()
+        .or_else(|| tokens.into_iter().next())
 }
 
 fn content_nouns(message: &str) -> Vec<String> {
@@ -618,6 +628,11 @@ const STOP: &[&str] = &[
     "before", "while", "anyway",
 ];
 
+const ADJECTIVES: &[&str] = &[
+    "red", "blue", "green", "black", "white", "gold", "silver", "small", "large", "old", "young",
+    "soft", "hard", "warm", "cool", "dark", "pale", "bright",
+];
+
 const SLOT_WORDS: &[&str] = &[
     "lighting",
     "light",
@@ -633,6 +648,8 @@ const SLOT_WORDS: &[&str] = &[
     "background",
     "warmer",
     "cooler",
+    "softer",
+    "harsher",
     "darker",
     "brighter",
     "closeup",
@@ -709,6 +726,84 @@ mod tests {
             &keep,
         ));
         assert_eq!(v, DriftVerdict::Stay);
+        assert_eq!(
+            evaluate(&input(
+                "make the light softer",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+    }
+
+    #[test]
+    fn shared_adjective_does_not_hide_a_new_subject() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut draft = input(
+            "red teapot on a shelf",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        draft.draft_prompt = "red fox on a mossy log";
+        draft.goal = "red fox still";
+        draft.subject = "red fox";
+        match evaluate(&draft) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"));
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        draft.message = "red fox closer crop";
+        assert_eq!(evaluate(&draft), DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn also_plus_new_noun_stays_when_classifier_adds_to_scene() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let v = evaluate(&input(
+            "also example-blue-teapot on the table",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        ));
+        assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn explicit_new_chat_overrides_an_earlier_decline() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "new chat for example-blue-teapot",
+            &recent,
+            14,
+            Some("example-blue-teapot"),
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
     }
 
     #[test]
