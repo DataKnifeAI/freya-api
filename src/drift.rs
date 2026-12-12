@@ -124,19 +124,19 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         return DriftVerdict::Stay;
     }
 
-    let new_noun = head_noun(message);
+    let explicit_fork = wants_new_chat(message);
+    let new_noun = replacement_noun(message).or_else(|| head_noun(message));
     let noun_is_new = new_noun
         .as_deref()
         .map(|n| !subject_blob_contains(&current, input, n))
         .unwrap_or(false);
     // Slot deltas stay when they do not introduce a new subject.
-    if crate::draft::looks_like_delta(message) && !noun_is_new {
+    if !explicit_fork && crate::draft::looks_like_delta(message) && !noun_is_new {
         return DriftVerdict::Stay;
     }
-    if is_slot_only_turn(message) && !noun_is_new {
+    if !explicit_fork && is_slot_only_turn(message) && !noun_is_new {
         return DriftVerdict::Stay;
     }
-    let explicit_fork = wants_new_chat(message);
     let destination_change = destination_changed(message, input.modality);
     let correction_replace = correction_replaces_subject(message, &current);
     let instead_or_new = said_instead_or_new_image(message);
@@ -162,6 +162,25 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
     }
 
     if !noun_is_new && !explicit_fork && !destination_change && !correction_replace {
+        return DriftVerdict::Stay;
+    }
+
+    let mut additive_stay = false;
+    if signals_disagree {
+        let tie = classifier(&DriftTieInput {
+            user_turn: message,
+            draft_subject: &current,
+            last_artifact_ids: input.last_artifact_ids,
+            pin_names: input.pin_names,
+        });
+        additive_stay = !explicit_fork
+            && (tie.intent == "iterate"
+                || tie.intent == "stay"
+                || tie.intent == "add-to-scene"
+                || tie.settling_slot == "reference");
+        let _ = (tie.competing_intent, tie.intent == "new-subject");
+    }
+    if additive_stay {
         return DriftVerdict::Stay;
     }
 
@@ -365,13 +384,36 @@ fn subject_blob_contains(current: &str, input: &DriftInput<'_>, noun: &str) -> b
     input.keep_list.iter().any(|k| subject_overlap(noun, k))
 }
 
+fn subject_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(str::trim)
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
 fn subject_overlap(a: &str, b: &str) -> bool {
     let aa = normalize_token(a);
     let bb = normalize_token(b);
     if aa.is_empty() || bb.is_empty() {
         return false;
     }
-    aa == bb || aa.contains(&bb) || bb.contains(&aa)
+    if aa == bb {
+        return true;
+    }
+    let a_tokens = subject_tokens(a);
+    let b_tokens = subject_tokens(b);
+    a_tokens.iter().any(|t| t == &bb) || b_tokens.iter().any(|t| t == &aa)
+}
+
+fn replacement_noun(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let idx = lower
+        .find(", no,")
+        .map(|i| i + 5)
+        .or_else(|| lower.find(" no, a ").map(|i| i + 7))
+        .or_else(|| lower.find(" no, an ").map(|i| i + 8))?;
+    head_noun(&message[idx.min(message.len())..])
 }
 
 fn normalize_token(raw: &str) -> String {
@@ -551,7 +593,8 @@ fn correction_replaces_subject(message: &str, current: &str) -> bool {
     if !marker {
         return false;
     }
-    head_noun(message)
+    replacement_noun(message)
+        .or_else(|| head_noun(message))
         .map(|n| !subject_overlap(&n, current))
         .unwrap_or(false)
 }
@@ -648,6 +691,7 @@ const SLOT_WORDS: &[&str] = &[
     "background",
     "warmer",
     "cooler",
+    "closer",
     "softer",
     "harsher",
     "darker",
@@ -784,6 +828,86 @@ mod tests {
             &keep,
         ));
         assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn correction_uses_the_replacement_noun() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "example-red-fox, no, example-blue-teapot instead",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("example-blue-teapot"));
+            }
+            other => panic!("expected correction fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn substring_subject_is_not_the_same_subject() {
+        let recent = vec!["draw a cat".into(); 6];
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut draft = input("draw a cathedral", &recent, 14, None, &pins, &arts, &keep);
+        draft.draft_prompt = "a cat on a step";
+        draft.goal = "cat still";
+        draft.subject = "cat";
+        match evaluate(&draft) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("cathedral"));
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_new_chat_is_not_blocked_by_a_slot_change() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "new chat with warmer lighting",
+            &recent,
+            4,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn closer_crop_is_not_drift() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "closer crop",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep
+            )),
+            DriftVerdict::Stay
+        );
     }
 
     #[test]
