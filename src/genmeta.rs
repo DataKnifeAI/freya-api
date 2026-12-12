@@ -63,7 +63,13 @@ fn deserialize_opt_f64_empty_none<'de, D>(deserializer: D) -> Result<Option<f64>
 where
     D: Deserializer<'de>,
 {
-    empty_or_missing_as_none(deserializer)
+    let value = empty_or_missing_as_none::<D, f64>(deserializer)?;
+    match value {
+        Some(n) if !n.is_finite() => Err(serde::de::Error::custom(
+            "expected a finite number, empty string, or null",
+        )),
+        other => Ok(other),
+    }
 }
 
 fn deserialize_opt_u32_empty_none<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -1515,5 +1521,17 @@ mod tests {
         let err = serde_json::from_value::<GenerationSettings>(json!({ "seed": "example-text" }))
             .expect_err("non-numeric seed must fail");
         assert!(err.to_string().contains("invalid") || err.to_string().contains("example-text"));
+    }
+
+    #[test]
+    fn generation_settings_nonfinite_cfg_strings_rejected() {
+        for raw in ["NaN", "inf", "-inf"] {
+            let err = serde_json::from_value::<GenerationSettings>(json!({ "cfg": raw }))
+                .expect_err("nonfinite cfg must fail");
+            assert!(
+                err.to_string().contains("finite") || err.to_string().contains(raw),
+                "{err}"
+            );
+        }
     }
 }
