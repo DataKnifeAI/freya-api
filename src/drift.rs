@@ -128,6 +128,12 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
     if is_chat_or_tool_turn(message) && !explicit_fork {
         return DriftVerdict::Stay;
     }
+    // "What is a teapot?" is guidance. A paint request stays eligible.
+    if !explicit_fork
+        && (crate::router::message_is_chat_not_media(message) || guidance_question(message))
+    {
+        return DriftVerdict::Stay;
+    }
 
     let current = current_subject_label(input.draft_prompt, input.goal, input.subject);
     if current.is_empty() {
@@ -178,7 +184,14 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
     if !explicit_fork && is_slot_only_turn(message) && !noun_is_new {
         return DriftVerdict::Stay;
     }
-    if !explicit_fork && is_scene_edit(message) && !correction_replaces_subject(message, &current) {
+    if !explicit_fork && crop_only_turn(message) {
+        return DriftVerdict::Stay;
+    }
+    if !explicit_fork
+        && is_scene_edit(message)
+        && !correction_replaces_subject(message, &current)
+        && !replaces_subject(message)
+    {
         return DriftVerdict::Stay;
     }
     let destination_change = destination_changed(message, input.modality);
@@ -210,6 +223,7 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
     }
 
     let mut additive_stay = false;
+    let mut tie_once = None;
     if signals_disagree {
         let tie = classifier(&DriftTieInput {
             user_turn: message,
@@ -222,7 +236,7 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
                 || tie.intent == "stay"
                 || tie.intent == "add-to-scene"
                 || tie.settling_slot == "reference");
-        let _ = (tie.competing_intent, tie.intent == "new-subject");
+        tie_once = Some(tie);
     }
     if additive_stay {
         return DriftVerdict::Stay;
@@ -259,15 +273,9 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         || (overlap_drop && noun_is_new && input.turn_count > FORK_TURN_THRESHOLD);
     let mut should_fork = should_fork;
 
-    if signals_disagree {
-        let tie = classifier(&DriftTieInput {
-            user_turn: message,
-            draft_subject: &current,
-            last_artifact_ids: input.last_artifact_ids,
-            pin_names: input.pin_names,
-        });
+    if let Some(tie) = tie_once.as_ref() {
         // Classifier cannot emit a generate prompt. Ties that settle on
-        // reference or stay keep the current chat.
+        // reference or stay keep the current chat. One result settles the tie.
         if tie.intent == "iterate"
             || tie.intent == "stay"
             || tie.intent == "add-to-scene"
@@ -281,7 +289,7 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         {
             should_fork = true;
         }
-        let _ = tie.competing_intent;
+        let _ = &tie.competing_intent;
     }
 
     if !should_fork {
@@ -435,10 +443,10 @@ fn subject_blob_contains(current: &str, input: &DriftInput<'_>, noun: &str) -> b
 }
 
 fn subject_tokens(raw: &str) -> Vec<String> {
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+    raw.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
         .map(str::trim)
-        .filter(|w| w.len() >= 3)
-        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| token_kept(w))
+        .map(|w| w.to_lowercase())
         .collect()
 }
 
@@ -467,14 +475,14 @@ fn replacement_noun(message: &str) -> Option<String> {
 }
 
 fn normalize_token(raw: &str) -> String {
-    raw.to_ascii_lowercase()
+    raw.to_lowercase()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .filter(|c| c.is_alphanumeric() || *c == '-')
         .collect()
 }
 
 fn head_noun(message: &str) -> Option<String> {
-    let tokens = content_nouns(message);
+    let tokens = content_nouns(strip_leading_polite(message));
     tokens
         .iter()
         .find(|w| !ADJECTIVES.contains(&w.as_str()))
@@ -485,24 +493,19 @@ fn head_noun(message: &str) -> Option<String> {
 /// Subject noun for a user turn. A weather-only phrase such as "Rainy weather"
 /// has no subject; "Draw a teapot in rainy weather" still yields teapot.
 fn subject_noun_for_turn(message: &str) -> Option<String> {
-    let tokens = content_nouns(message);
-    if message.to_ascii_lowercase().contains("weather") {
-        return tokens
-            .into_iter()
-            .find(|word| !ADJECTIVES.contains(&word.as_str()) && !is_weather_value(word));
-    }
+    // Weather words are filtered inside the phrase parser, so
+    // "Draw a mountain gorilla in rainy weather" keeps the full subject.
     subject_phrase(message)
 }
 
 fn subject_phrase(message: &str) -> Option<String> {
-    let message = strip_leading_polite(message);
-    let lower = message.to_ascii_lowercase();
+    let lower = strip_leading_polite(message).to_lowercase();
     let cut = [" on ", " in ", " at ", " under ", " beside "]
         .iter()
         .filter_map(|prep| lower.find(prep))
         .min()
         .unwrap_or(lower.len());
-    let tokens = content_nouns(&message[..cut.min(message.len())]);
+    let tokens = content_nouns(&lower[..cut.min(lower.len())]);
     let nouns: Vec<String> = tokens
         .into_iter()
         .filter(|word| {
@@ -510,7 +513,6 @@ fn subject_phrase(message: &str) -> Option<String> {
                 && !is_weather_value(word)
                 && !is_pose_or_action(word)
         })
-        .take(2)
         .collect();
     if nouns.is_empty() {
         None
@@ -524,7 +526,10 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
     if tokens.is_empty() {
         return false;
     }
-    let blob = format!("{} {} {}", current, input.goal, input.subject);
+    // Scene words in the goal are not the subject. "fox on a stone bridge"
+    // still leaves "stone bridge" as a new subject.
+    let goal_subject = subject_phrase(input.goal).unwrap_or_default();
+    let blob = format!("{} {} {}", current, goal_subject, input.subject);
     let known = subject_tokens(&blob);
     tokens
         .iter()
@@ -535,6 +540,10 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
 /// "A paint factory" does not start with a render verb, so it stays a setting answer.
 fn strip_leading_polite(message: &str) -> &str {
     const PREFIXES: &[&str] = &[
+        "could you please ",
+        "can you please ",
+        "would you please ",
+        "will you please ",
         "please ",
         "could you ",
         "can you ",
@@ -543,7 +552,7 @@ fn strip_leading_polite(message: &str) -> &str {
     ];
     let mut rest = message.trim_start();
     loop {
-        let lower = rest.to_ascii_lowercase();
+        let lower = rest.to_lowercase();
         let matched = PREFIXES
             .iter()
             .copied()
@@ -556,10 +565,29 @@ fn strip_leading_polite(message: &str) -> &str {
 }
 
 fn render_command(message: &str) -> bool {
-    let text = strip_leading_polite(message).to_ascii_lowercase();
-    ["draw ", "generate ", "paint ", "render "]
-        .iter()
-        .any(|verb| text.starts_with(verb))
+    let text = strip_leading_polite(message).to_lowercase();
+    if [
+        "draw ",
+        "generate ",
+        "paint ",
+        "render ",
+        "sketch ",
+        "illustrate ",
+    ]
+    .iter()
+    .any(|verb| text.starts_with(verb))
+    {
+        return true;
+    }
+    // "Make me an illustration" is a render request. "Outdoor daylight" is not.
+    [
+        "make me an illustration",
+        "make an illustration",
+        "create an illustration",
+        "create me an illustration",
+    ]
+    .iter()
+    .any(|phrase| text.starts_with(phrase))
 }
 
 fn typed_interview_answer(message: &str) -> bool {
@@ -572,7 +600,9 @@ fn typed_interview_answer(message: &str) -> bool {
     {
         return false;
     }
-    message.split_whitespace().count() <= 8
+    // Length alone does not reject a setting description.
+    // Explicit renders and new-chat requests already returned above.
+    true
 }
 
 fn is_weather_value(word: &str) -> bool {
@@ -599,12 +629,16 @@ fn is_weather_value(word: &str) -> bool {
     )
 }
 
+fn token_kept(word: &str) -> bool {
+    word.chars().count() >= 3 || !word.is_ascii()
+}
+
 fn content_nouns(message: &str) -> Vec<String> {
     message
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
         .map(str::trim)
-        .filter(|w| w.len() >= 3)
-        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| token_kept(w))
+        .map(|w| w.to_lowercase())
         .filter(|w| !STOP.contains(&w.as_str()) && !SLOT_WORDS.contains(&w.as_str()))
         .collect()
 }
@@ -658,6 +692,16 @@ fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
         return 0.0;
     }
     dot / (na.sqrt() * nb.sqrt())
+}
+
+fn guidance_question(message: &str) -> bool {
+    let lower = message.trim().to_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "what" | "why" | "how" | "who" | "when" | "where" | "which"
+    ) && !render_command(&lower)
+        && crate::router::direct_media_ask(message) == crate::router::DirectMedia::None
 }
 
 fn is_chat_or_tool_turn(message: &str) -> bool {
@@ -726,8 +770,42 @@ fn wants_new_chat(message: &str) -> bool {
     NEW_CHAT_KEYS.iter().any(|key| phrase_match(&m, key, false))
 }
 
+fn without_quoted(message: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = message.chars().collect();
+    for (i, ch) in chars.iter().copied().enumerate() {
+        if let Some(open) = quote {
+            let close = match open {
+                '“' => '”',
+                '‘' => '’',
+                other => other,
+            };
+            if ch == close || ch == open {
+                quote = None;
+            }
+            out.push(' ');
+            continue;
+        }
+        let starts_quote = matches!(ch, '"' | '“' | '”')
+            || (matches!(ch, '\'' | '‘' | '’')
+                && !chars
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|prev| prev.is_alphabetic()));
+        if starts_quote && ch != '’' {
+            quote = Some(ch);
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn chat_intent_text(message: &str) -> String {
-    message.to_ascii_lowercase().replace(['’', '‘'], "'")
+    without_quoted(message)
+        .to_lowercase()
+        .replace(['’', '‘'], "'")
 }
 
 /// True when `needle` occurs in a clause that is negated (`want_negated`)
@@ -784,13 +862,34 @@ fn chat_phrase_negated(clause: &str) -> bool {
         "no",
     ];
     let tail = clause.trim_end();
-    MARKERS.iter().any(|marker| {
+    if MARKERS.iter().any(|marker| {
         tail == *marker
             || tail.ends_with(marker)
                 && tail
                     .as_bytes()
                     .get(tail.len().saturating_sub(marker.len() + 1))
                     .is_none_or(|b| !b.is_ascii_alphanumeric())
+    }) {
+        return true;
+    }
+    // "don't open a new chat" puts command filler between the negation and the key.
+    // "without a lid in a new chat" keeps a scene word, so it stays a request.
+    const NEG: &[&str] = &["do not", "don't", "dont", "never", "not"];
+    const FILLER: &[&str] = &[
+        "please", "open", "start", "a", "an", "the", "to", "want", "need", "for", "in",
+    ];
+    NEG.iter().any(|neg| {
+        let Some(at) = tail.rfind(neg) else {
+            return false;
+        };
+        let before_ok = at == 0 || !tail.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let after = at + neg.len();
+        let after_ok = after >= tail.len() || !tail.as_bytes()[after].is_ascii_alphanumeric();
+        if !before_ok || !after_ok {
+            return false;
+        }
+        let rest = tail[after..].trim();
+        !rest.is_empty() && rest.split_whitespace().all(|word| FILLER.contains(&word))
     })
 }
 
@@ -853,7 +952,14 @@ fn correction_replaces_subject(message: &str, current: &str) -> bool {
 }
 
 fn looks_like_pronoun_or_ordinal(message: &str) -> bool {
-    let m = format!(" {} ", message.to_ascii_lowercase());
+    // "this time" is timing, not a reference to the last image.
+    let cleaned = message
+        .to_ascii_lowercase()
+        .replace("this time", " ")
+        .replace("that time", " ")
+        .replace("this turn", " ")
+        .replace("that turn", " ");
+    let m = format!(" {} ", cleaned);
     const KEYS: &[&str] = &[
         " it ",
         " that ",
@@ -919,8 +1025,8 @@ fn pin_matches_current_subject(pin: &str, label: &str) -> bool {
 }
 
 fn pin_parts(raw: &str) -> Vec<String> {
-    raw.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .map(str::to_string)
@@ -1017,6 +1123,24 @@ fn is_non_subject_interview_topic(topic: &str) -> bool {
     )
 }
 
+fn replaces_subject(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("change the subject") || m.contains("replace the subject")
+}
+
+fn crop_only_turn(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    if !lower.contains("crop") {
+        return false;
+    }
+    content_nouns(message).iter().all(|word| {
+        matches!(
+            word.as_str(),
+            "left" | "right" | "top" | "bottom" | "center" | "edge" | "side" | "frame"
+        )
+    })
+}
+
 fn is_scene_edit(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     const KEYS: &[&str] = &[
@@ -1043,10 +1167,11 @@ fn second_new_subject_after_decline(
 
 const STOP: &[&str] = &[
     "the", "and", "for", "with", "from", "that", "this", "then", "than", "into", "onto", "just",
-    "please", "make", "draw", "show", "image", "picture", "still", "photo", "generate", "create",
-    "render", "paint", "video", "clip", "gif", "want", "need", "help", "some", "more", "same",
-    "like", "keep", "only", "change", "new", "now", "also", "instead", "chat", "session", "start",
-    "over", "here", "going", "about", "after", "before", "while", "anyway",
+    "don't", "dont", "could", "would", "please", "make", "draw", "show", "image", "picture",
+    "still", "photo", "generate", "create", "render", "paint", "video", "clip", "gif", "want",
+    "need", "help", "some", "more", "same", "like", "keep", "only", "change", "new", "now", "also",
+    "instead", "chat", "session", "start", "over", "here", "going", "about", "after", "before",
+    "while", "anyway",
 ];
 
 const ADJECTIVES: &[&str] = &[
@@ -1502,10 +1627,10 @@ mod tests {
 
     #[test]
     fn classifier_hook_runs_on_also_plus_new_noun() {
-        fn force_stay(_input: &DriftTieInput<'_>) -> DriftTieOutput {
+        fn force_fork(_input: &DriftTieInput<'_>) -> DriftTieOutput {
             DriftTieOutput {
-                intent: "stay".into(),
-                competing_intent: "new-subject".into(),
+                intent: "new-subject".into(),
+                competing_intent: "stay".into(),
                 settling_slot: "subject".into(),
             }
         }
@@ -1523,9 +1648,12 @@ mod tests {
                 &arts,
                 &keep,
             ),
-            force_stay,
+            force_fork,
         );
-        assert_eq!(v, DriftVerdict::Stay);
+        match v {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("callback was ignored: {other:?}"),
+        }
     }
 
     #[test]
@@ -1892,6 +2020,18 @@ mod tests {
             DriftVerdict::SuggestFork(_) => {}
             other => panic!("expected fork, got {other:?}"),
         }
+        req.message = "Could you paint the teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject)
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        req.message = "Make me an illustration of a teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2168,5 +2308,271 @@ mod tests {
         req.goal = "fox";
         req.subject = "fox";
         assert_eq!(evaluate(&req), DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn this_time_still_asks_before_dropping_a_pin() {
+        let recent = recent_same_subject();
+        let pins = vec!["fox-pin".into()];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input(
+            "Draw a teapot instead this time",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        req.draft_prompt = "fox cub";
+        req.goal = "fox cub";
+        req.subject = "fox cub";
+        match evaluate(&req) {
+            DriftVerdict::AskPinConflict { new_subject, .. } => {
+                assert!(new_subject.contains("teapot"), "{new_subject}");
+            }
+            other => panic!("expected pin conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_scene_word_in_the_goal_is_not_the_subject() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input(
+            "Draw a stone bridge",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        req.draft_prompt = "fox";
+        req.goal = "fox on a stone bridge";
+        req.subject = "fox";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("bridge"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn polite_paint_keeps_the_named_subject() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input(
+            "Could you paint the fox",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        req.draft_prompt = "fox";
+        req.goal = "fox";
+        req.subject = "fox";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.message = "Could you paint the teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refusing_to_open_a_new_chat_does_not_fork() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "Draw a teapot; please don't open a new chat",
+                &recent,
+                3,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+        match evaluate(&input(
+            "Draw a teapot without a lid in a new chat",
+            &recent,
+            3,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_subject_can_fork() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input("Draw a 龍", &recent, 14, None, &pins, &arts, &keep)) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains('龍'), "{}", s.new_subject)
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn review_regressions_stay_or_fork_as_named() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "Draw a button labeled \"new chat\"",
+                &recent,
+                3,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+        match evaluate(&input(
+            "Change the subject to a teapot",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject)
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        let mut setting = input(
+            "A quiet garden behind the house with a low stone wall",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        setting.pending_topic = Some("setting");
+        assert_eq!(evaluate(&setting), DriftVerdict::Stay);
+        let upins = vec!["龍-pin".into()];
+        let mut uni = input("Draw a teapot", &recent, 14, None, &upins, &arts, &keep);
+        uni.draft_prompt = "龍";
+        uni.goal = "龍";
+        uni.subject = "龍";
+        match evaluate(&uni) {
+            DriftVerdict::AskPinConflict { .. } => {}
+            other => panic!("expected pin conflict, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate(&input(
+                "Draw a teapot, not in a new chat",
+                &recent,
+                3,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+        let mut statue = input(
+            "Draw a giant stone bridge",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        statue.draft_prompt = "giant stone statue";
+        statue.goal = "giant stone statue";
+        statue.subject = "giant stone statue";
+        match evaluate(&statue) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("bridge"), "{}", s.new_subject)
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        let mut weather = input(
+            "Draw a mountain gorilla in rainy weather",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        weather.draft_prompt = "mountain cabin";
+        weather.goal = "mountain cabin";
+        weather.subject = "mountain cabin";
+        match evaluate(&weather) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("gorilla"), "{}", s.new_subject)
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        let mut sketch = input(
+            "Please sketch a teapot",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        sketch.pending_topic = Some("setting");
+        match evaluate(&sketch) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate(&input(
+                "crop to the left edge",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep
+            )),
+            DriftVerdict::Stay
+        );
+        assert_eq!(
+            evaluate(&input(
+                "What is a teapot?",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep
+            )),
+            DriftVerdict::Stay
+        );
     }
 }
