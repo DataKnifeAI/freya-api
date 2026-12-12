@@ -461,7 +461,7 @@ pub fn normalize_topic_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-fn topic_already_answered(draft: &GenerateDraft, topic: &str) -> bool {
+pub fn topic_already_answered(draft: &GenerateDraft, topic: &str) -> bool {
     let key = normalize_topic_key(topic);
     if key.is_empty() {
         return false;
@@ -908,6 +908,17 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     }
     if router::message_is_chat_not_media(msg) || looks_like_asset_tool_intent(msg) {
         return Flow::Interview;
+    }
+    // A counted variation, a logo with its text and aspect, or an icon with a
+    // named subject is already specific enough to render.
+    if looks_like_open_media_request(msg) {
+        return Flow::Interview;
+    }
+    if counted_variation(msg).is_some() || locked_logo_ask(msg) || icon_ask_with_subject(msg) {
+        return Flow::Generate;
+    }
+    if ready_subject_ask(msg) && draft.interview.pending.is_empty() {
+        return Flow::Generate;
     }
     // A new open request is a fresh subject even when it also contains a delta cue
     // such as "at night". Refinements like "Let's make it night" are excluded above.
@@ -1568,6 +1579,15 @@ pub fn prompt_for_generate(draft: &GenerateDraft, message: &str) -> String {
     if wants_generate_anyway(msg) {
         return strip_generate_anyway(msg);
     }
+    if counted_variation(msg).is_some()
+        || locked_logo_ask(msg)
+        || icon_ask_with_subject(msg)
+        || (user_subject_token(msg).is_some()
+            && (msg.to_ascii_lowercase().contains("portrait")
+                || msg.to_ascii_lowercase().contains("exact words")))
+    {
+        return msg.to_string();
+    }
     if ready_syntax(msg) || looks_like_scene_brief(msg) || msg.split_whitespace().count() >= 8 {
         return msg.to_string();
     }
@@ -1602,6 +1622,610 @@ fn strip_generate_anyway(message: &str) -> String {
         .trim_matches(|c: char| c == ',' || c == ':' || c == '.')
         .trim()
         .to_string()
+}
+
+/// Pin fields the generate path needs. Trigger words are resources, not the subject.
+#[derive(Debug, Clone, Default)]
+pub struct PinHint {
+    pub name: String,
+    pub scale: f64,
+    pub path: Option<String>,
+    pub trigger_word: Option<String>,
+    pub subject: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinConflict {
+    pub pin_subject: String,
+    pub user_subject: String,
+    pub pin_name: String,
+    pub pin_path: Option<String>,
+}
+
+fn example_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(|w| w.trim_matches('-').to_ascii_lowercase())
+        .filter(|w| w.starts_with("example-") && w.len() > "example-".len())
+        .collect()
+}
+
+fn pin_role_token(token: &str) -> bool {
+    const ROLES: &[&str] = &[
+        "example-lora",
+        "example-style",
+        "example-character",
+        "example-landscape",
+        "example-pin",
+    ];
+    ROLES
+        .iter()
+        .any(|role| token == *role || token.starts_with(&format!("{role}-")))
+        || token.contains("lora")
+        || token.contains("style")
+        || token.contains("landscape")
+}
+
+/// Character subject declared by a pin. Style and landscape pins do not declare one.
+pub fn pin_character_subject(pin: &PinHint) -> Option<String> {
+    let kind = pin.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+    let name = pin.name.to_ascii_lowercase();
+    let generic = kind.is_empty() || kind == "lora" || kind == "lycoris";
+    if kind.contains("style") || kind.contains("landscape") {
+        return None;
+    }
+    if generic && (name.contains("style") || name.contains("landscape")) {
+        return None;
+    }
+    if kind.is_empty() && (name.contains("style") || name.contains("landscape")) {
+        return None;
+    }
+    if let Some(subject) = pin
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(subject.to_ascii_lowercase());
+    }
+    let character =
+        kind.contains("character") || name.contains("character") || name.contains("char");
+    if !character {
+        return None;
+    }
+    example_tokens(&pin.name)
+        .into_iter()
+        .find(|token| !pin_role_token(token))
+}
+
+fn declared_user_subject(text: &str, pins: &[PinHint]) -> Option<String> {
+    let declared = pins.iter().any(|pin| {
+        pin.subject
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    });
+    if !declared {
+        return None;
+    }
+    let cleaned = text
+        .trim()
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    let stripped = cleaned
+        .strip_prefix("draw a ")
+        .or_else(|| cleaned.strip_prefix("draw "))
+        .or_else(|| cleaned.strip_prefix("make a "))
+        .unwrap_or(cleaned.as_str())
+        .trim();
+    if stripped.is_empty() || stripped.split_whitespace().count() > 8 {
+        return None;
+    }
+    if !cleaned.contains("draw ")
+        && example_tokens(&cleaned).is_empty()
+        && stripped.contains(" and ")
+    {
+        return None;
+    }
+    if is_ready_confirm(text)
+        || crate::router::message_is_chat_not_media(text)
+        || matches!(
+            stripped,
+            "ok" | "okay" | "yes" | "yep" | "sure" | "thanks" | "thank you" | "no" | "nope"
+        )
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub fn user_subject_for_ready(text: &str) -> Option<String> {
+    user_subject_token(text)
+}
+
+pub fn ready_subject_ask(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    user_subject_token(message).is_some()
+        && (lower.contains("portrait") || lower.contains("exact words"))
+        && !looks_like_open_media_request(message)
+}
+
+fn user_subject_token(text: &str) -> Option<String> {
+    example_tokens(text)
+        .into_iter()
+        .find(|token| !pin_role_token(token))
+        .or_else(|| plain_subject_phrase(text))
+}
+
+fn plain_subject_phrase(text: &str) -> Option<String> {
+    let lower = text.trim().to_ascii_lowercase();
+    let markers = [" of a ", " of an ", " of the ", " of "];
+    for marker in markers {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..]
+                .split([',', '.', '?', '!'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let words: Vec<&str> = rest.split_whitespace().take(4).collect();
+            if words.is_empty()
+                || words
+                    .iter()
+                    .any(|w| pin_role_token(w) || w.contains("lora"))
+            {
+                continue;
+            }
+            let phrase = words.join(" ");
+            if phrase.starts_with("example-") {
+                continue;
+            }
+            return Some(phrase);
+        }
+    }
+    None
+}
+
+/// One conflict when a character pin names a subject the user did not ask for.
+pub fn pin_subject_conflict(
+    message: &str,
+    draft_prompt: &str,
+    pins: &[PinHint],
+) -> Option<PinConflict> {
+    let from_message = user_subject_token(message).or_else(|| {
+        let draft_subject = user_subject_token(draft_prompt);
+        if draft_subject.is_some()
+            && user_subject_token(message).is_none()
+            && !message.to_ascii_lowercase().contains("draw ")
+        {
+            None
+        } else {
+            declared_user_subject(message, pins)
+        }
+    });
+    let user = from_message
+        .clone()
+        .or_else(|| user_subject_token(draft_prompt))
+        .or_else(|| declared_user_subject(draft_prompt, pins))?;
+    for pin in pins {
+        let Some(pin_subject) = pin_character_subject(pin) else {
+            continue;
+        };
+        let matches_pin = user == pin_subject
+            || phrase_present(&user, &pin_subject)
+            || user
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|word| word == pin_subject);
+        if matches_pin {
+            continue;
+        }
+        return Some(PinConflict {
+            pin_subject,
+            user_subject: user,
+            pin_name: pin.name.clone(),
+            pin_path: pin.path.clone(),
+        });
+    }
+    None
+}
+
+pub fn pin_conflict_question(conflict: &PinConflict) -> Value {
+    let keep = format!("{} in that style", conflict.user_subject);
+    let swap = format!("{} instead", conflict.pin_subject);
+    json!({
+        "id": "pin-conflict",
+        "topic": "pin-conflict",
+        "text": format!(
+            "The pinned character is {}, and the subject is {}. Which should we draw?",
+            conflict.pin_subject, conflict.user_subject
+        ),
+        "allowCustom": true,
+        "kind": "interview",
+        "choices": [
+            { "id": "keep", "label": keep, "value": keep },
+            { "id": "pin", "label": swap, "value": swap },
+            { "id": "unpin", "label": "Unpin", "value": "unpin" }
+        ]
+    })
+}
+
+pub fn pin_conflict_open(draft: &GenerateDraft) -> bool {
+    draft
+        .interview
+        .pending
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("pin-conflict"))
+        && !topic_already_answered(draft, "pin-conflict")
+}
+
+/// Keep the user subject at the head and append trigger words the prompt lacks.
+fn phrase_present(hay: &str, phrase: &str) -> bool {
+    let hay = hay.to_ascii_lowercase();
+    let phrase = phrase.to_ascii_lowercase();
+    if phrase.is_empty() {
+        return false;
+    }
+    let bytes = hay.as_bytes();
+    let needle = phrase.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(&phrase) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !boundary_char(bytes[idx - 1]);
+        let end = idx + needle.len();
+        let after_ok = end == bytes.len() || !boundary_char(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + hay[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+        if start >= hay.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn boundary_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
+    let mut out = prompt.trim().to_string();
+    if out.is_empty() {
+        return out;
+    }
+    for pin in pins {
+        let Some(raw) = pin.trigger_word.as_deref() else {
+            continue;
+        };
+        for trigger in raw.split(',') {
+            let trigger = trigger.trim();
+            if trigger.is_empty() {
+                continue;
+            }
+            if phrase_present(&out, trigger) {
+                continue;
+            }
+            out = format!("{out}, {trigger}");
+        }
+    }
+    out
+}
+
+pub fn pin_list_value(pins: &[PinHint]) -> Value {
+    json!(pins
+        .iter()
+        .map(|pin| {
+            json!({
+                "name": pin.name,
+                "scale": pin.scale,
+                "path": pin.path,
+                "triggerWord": pin.trigger_word,
+                "subject": pin.subject,
+                "kind": pin.kind,
+            })
+        })
+        .collect::<Vec<_>>())
+}
+
+/// Put the session pins on generate args and merge their triggers into the prompt.
+pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    obj.insert("loras".into(), pin_list_value(pins));
+    if let Some(prompt) = obj
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        obj.insert(
+            "prompt".into(),
+            json!(prompt_with_pin_triggers(&prompt, pins)),
+        );
+    }
+    if let Some(goal) = obj.get("goal").and_then(|v| v.as_str()).map(str::to_string) {
+        obj.insert("goal".into(), json!(prompt_with_pin_triggers(&goal, pins)));
+    }
+}
+
+fn variation_token_index(lower: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("variation") {
+        let idx = search + rel;
+        let before = lower[..idx].trim();
+        let word = before.split_whitespace().last().unwrap_or("");
+        let counted = matches!(
+            word,
+            "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight"
+        ) || word.chars().all(|c| c.is_ascii_digit()) && !word.is_empty();
+        if counted {
+            return Some(idx);
+        }
+        search = idx + "variation".len();
+    }
+    None
+}
+
+pub fn counted_variation_number(message: &str) -> Option<u32> {
+    let lower = message.to_ascii_lowercase();
+    let idx = variation_token_index(&lower)?;
+    let before = lower[..idx].trim();
+    let word = before.split_whitespace().last()?;
+    match word {
+        "one" | "1" => Some(1),
+        "two" | "2" => Some(2),
+        "three" | "3" => Some(3),
+        "four" | "4" => Some(4),
+        "five" | "5" => Some(5),
+        "six" | "6" => Some(6),
+        "seven" | "7" => Some(7),
+        "eight" | "8" => Some(8),
+        other => other.parse().ok(),
+    }
+}
+
+pub fn counted_variation(message: &str) -> Option<u32> {
+    let lower = message.to_ascii_lowercase();
+    let idx = variation_token_index(&lower)?;
+    if quoted_at(&lower, idx) {
+        return None;
+    }
+    let before = lower[..idx].trim();
+    let word = before.split_whitespace().last()?;
+    let n = match word {
+        "one" | "1" => 1,
+        "two" | "2" => 2,
+        "three" | "3" => 3,
+        "four" | "4" => 4,
+        "five" | "5" => 5,
+        "six" | "6" => 6,
+        "seven" | "7" => 7,
+        "eight" | "8" => 8,
+        other => other.parse().ok()?,
+    };
+    let scene = lower
+        .split_once("variations of")
+        .or_else(|| lower.split_once("variation of"))
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or("");
+    if user_subject_token(message).is_some() || !scene.is_empty() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+pub fn locked_logo_ask(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("logo")
+        && (lower.contains("says") || lower.contains('"') || lower.contains("example"))
+        && (lower.contains("square") || lower.contains("wide") || lower.contains("16:9"))
+}
+
+pub fn icon_ask_with_subject(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("icon") || lower.contains("game icon")) && user_subject_token(message).is_some()
+}
+
+pub fn start_frame_id(session: Option<&Value>) -> Option<String> {
+    let session = session?;
+    let primary = session.get("startFrame").and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                v.get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    });
+    primary.or_else(|| {
+        session
+            .get("startFrameId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+pub fn start_frame_subject(session: Option<&Value>) -> Option<String> {
+    session
+        .and_then(|s| s.get("startFrame"))
+        .and_then(|v| v.get("subject"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn distinct_user_subjects(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in example_tokens(text) {
+        if pin_role_token(&token) || out.iter().any(|seen| seen == &token) {
+            continue;
+        }
+        out.push(token);
+    }
+    if out.len() >= 2 {
+        let lower = text.to_ascii_lowercase();
+        if let Some((left, right)) = split_outside_quotes(&lower, " or ") {
+            let left_subject = example_tokens(left)
+                .into_iter()
+                .find(|token| !pin_role_token(token));
+            let right_subject = example_tokens(right)
+                .into_iter()
+                .find(|token| !pin_role_token(token));
+            if let (Some(first), Some(second)) = (left_subject, right_subject) {
+                if first != second {
+                    return vec![first, second];
+                }
+            }
+            return Vec::new();
+        }
+        return out;
+    }
+    let lower = text.to_ascii_lowercase();
+    let split = split_outside_quotes(&lower, " or ")
+        .or_else(|| split_outside_quotes(&lower, ", no "))
+        .or_else(|| split_outside_quotes(&lower, " no, "));
+    if let Some((left, right)) = split {
+        let right_subject = right.trim_start().starts_with("a ")
+            || right.trim_start().starts_with("an ")
+            || right.trim_start().starts_with("the ");
+        let attribute = left.contains(" with ")
+            || ((left.contains(" on ") || left.contains(" in ")) && !right_subject);
+        if !attribute {
+            let instruction = |side: &str| {
+                !side.contains("portrait of")
+                    && (side.contains("crop") || side.contains("use ") || side.contains("wider"))
+            };
+            if !instruction(left) && !instruction(right) {
+                let first = plain_side(left);
+                let second = plain_side(right);
+                if let (Some(a), Some(b)) = (first, second) {
+                    if a != b {
+                        return vec![a, b];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn plain_side(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            !matches!(
+                *w,
+                "draw" | "make" | "a" | "an" | "the" | "or" | "you" | "pick" | "please" | "instead"
+            )
+        })
+        .take(6)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(at) = words.iter().position(|word| *word == "of") {
+        let rest: Vec<&str> = words.iter().skip(at + 1).copied().take(4).collect();
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(rest.join(" "));
+    }
+    Some(words.join(" "))
+}
+
+fn quoted_at(text: &str, index: usize) -> bool {
+    let mut quote = None;
+    let mut at = 0;
+    while at < text.len() && at < index {
+        let ch = text[at..].chars().next().unwrap_or('\0');
+        if quote.is_none() && (ch == '"' || ch == '\'') {
+            quote = Some(ch);
+        } else if quote == Some(ch) {
+            quote = None;
+        }
+        at += ch.len_utf8();
+    }
+    quote.is_some()
+}
+
+fn split_outside_quotes<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let mut quote = None;
+    let mut index = 0;
+    while index < text.len() {
+        let ch = text[index..].chars().next()?;
+        if quote.is_none() && (ch == '"' || ch == '\'') {
+            quote = Some(ch);
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && text[index..].starts_with(sep) {
+            return Some((&text[..index], &text[index + sep.len()..]));
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
+/// Two named subjects joined by "or". One question picks which to draw.
+pub fn either_subject_pair(message: &str) -> Option<(String, String)> {
+    let lower = message.to_ascii_lowercase();
+    split_outside_quotes(&lower, " or ")?;
+    let subjects = distinct_user_subjects(message);
+    if subjects.len() < 2 {
+        return None;
+    }
+    Some((subjects[0].clone(), subjects[1].clone()))
+}
+
+/// A correction names a second subject. Ask which one to keep.
+pub fn correction_subject_pair(message: &str) -> Option<(String, String)> {
+    let lower = message.to_ascii_lowercase();
+    if !(lower.contains(", no") || lower.contains(" no,") || lower.contains("instead")) {
+        return None;
+    }
+    let subjects = distinct_user_subjects(message);
+    if subjects.len() < 2 {
+        return None;
+    }
+    Some((subjects[0].clone(), subjects[1].clone()))
+}
+
+pub fn subject_choice_question(topic: &str, first: &str, second: &str, text: &str) -> Value {
+    json!({
+        "id": topic,
+        "topic": topic,
+        "text": text,
+        "allowCustom": true,
+        "kind": "interview",
+        "choices": [
+            { "id": "first", "label": first, "value": first },
+            { "id": "second", "label": second, "value": second }
+        ]
+    })
+}
+
+pub fn looks_like_start_frame_motion(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "push in",
+        "push-in",
+        "pan ",
+        "camera",
+        "looks up",
+        "looks left",
+        "steam",
+        "motion",
+        "slow ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
 }
 
 /// Build generate_image / generate_video / run_session args from draft + message.
@@ -1664,6 +2288,7 @@ pub fn draft_to_generate_args(draft: &GenerateDraft, message: &str) -> (String, 
         ("generate_video".into(), args)
     } else if modality == "series"
         || message.to_ascii_lowercase().contains("variations")
+        || counted_variation(message).is_some_and(|n| n > 1)
         || message.to_ascii_lowercase().contains("run session")
     {
         let mut series = json!({ "goal": prompt });
@@ -1682,7 +2307,10 @@ pub fn draft_to_generate_args(draft: &GenerateDraft, message: &str) -> (String, 
 
 pub fn enhance_for_ready_message(message: &str) -> Option<&'static str> {
     let lower = message.trim().to_ascii_lowercase();
-    if router::looks_like_tag_prompt(&lower) || lower.starts_with("prompt:") {
+    if router::looks_like_tag_prompt(&lower)
+        || lower.starts_with("prompt:")
+        || lower.contains("exact words")
+    {
         Some("off")
     } else {
         None
@@ -1692,6 +2320,82 @@ pub fn enhance_for_ready_message(message: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_pin(name: &str, trigger: &str, subject: Option<&str>, kind: &str) -> PinHint {
+        PinHint {
+            name: name.into(),
+            scale: 1.0,
+            path: Some(format!("loras/{name}.safetensors")),
+            trigger_word: Some(trigger.into()),
+            subject: subject.map(str::to_string),
+            kind: Some(kind.into()),
+        }
+    }
+
+    #[test]
+    fn pin_triggers_stay_behind_the_user_subject() {
+        let pins = [example_pin(
+            "example-style-lora",
+            "example_style",
+            None,
+            "style",
+        )];
+        let prompt = prompt_with_pin_triggers("example-blue-teapot", &pins);
+        assert!(prompt.starts_with("example-blue-teapot"));
+        assert!(prompt.contains("example_style"));
+        assert!(!prompt.to_ascii_lowercase().contains("example-style-lora"));
+        let again = prompt_with_pin_triggers(&prompt, &pins);
+        assert_eq!(again.matches("example_style").count(), 1);
+    }
+
+    #[test]
+    fn character_pin_conflicts_only_with_a_different_subject() {
+        let pins = [example_pin(
+            "example-character-lora",
+            "example_trigger",
+            Some("example-knight"),
+            "character",
+        )];
+        assert!(pin_subject_conflict("example-knight, portrait", "", &pins).is_none());
+        let conflict = pin_subject_conflict("example-red-fox", "", &pins).expect("conflict");
+        assert_eq!(conflict.user_subject, "example-red-fox");
+        assert_eq!(conflict.pin_subject, "example-knight");
+        let question = pin_conflict_question(&conflict);
+        assert_eq!(question["allowCustom"], true);
+        assert_eq!(question["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            question["choices"][0]["value"],
+            "example-red-fox in that style"
+        );
+        let style = [example_pin(
+            "example-style-lora",
+            "example_style",
+            None,
+            "style",
+        )];
+        assert!(pin_subject_conflict("example-red-fox", "", &style).is_none());
+    }
+
+    #[test]
+    fn counted_variations_and_locked_logo_are_ready_asks() {
+        let d = GenerateDraft::default();
+        assert_eq!(
+            counted_variation("four variations of example-red-fox"),
+            Some(4)
+        );
+        assert_eq!(
+            classify("four variations of example-red-fox", &d),
+            Flow::Generate
+        );
+        assert_eq!(
+            classify("logo that says EXAMPLE, flat vector, square", &d),
+            Flow::Generate
+        );
+        assert_eq!(
+            classify("game icon of example-blue-teapot", &d),
+            Flow::Generate
+        );
+    }
 
     #[test]
     fn short_subject_interviews() {

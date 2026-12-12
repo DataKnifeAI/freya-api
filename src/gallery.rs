@@ -17,6 +17,8 @@ pub struct ArtifactLoraMeta {
     pub model_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_word: Option<String>,
 }
 
 fn lora_scale_one() -> f32 {

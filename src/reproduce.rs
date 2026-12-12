@@ -309,6 +309,7 @@ pub fn apply_gallery_meta(
                         "scale": l.scale,
                         "versionId": l.version_id.or(asset.version_id),
                         "modelId": l.model_id.or(asset.model_id),
+                        "triggerWord": l.trigger_word,
                     }))
                 } else {
                     missing_loras.push(l.name.clone());

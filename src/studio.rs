@@ -13,6 +13,8 @@ const CARD_KEYS: &[&str] = &[
     "downloadUrl",
     "destPath",
     "triggerWord",
+    "trainedWords",
+    "subject",
     "baseModel",
     "path",
     "versionId",
@@ -208,7 +210,7 @@ pub fn sanitize_card(card: &Value, pin: bool) -> Result<Value, String> {
                     out.insert((*key).to_string(), json!(path));
                 }
             }
-            "name" | "modelType" | "kind" | "triggerWord" | "baseModel" => {
+            "name" | "modelType" | "kind" | "triggerWord" | "subject" | "baseModel" => {
                 if let Some(s) = val.as_str() {
                     let s = s.trim();
                     if !s.is_empty() && !looks_secret_text(s) && s.len() <= 240 {
@@ -238,7 +240,34 @@ pub fn sanitize_card(card: &Value, pin: bool) -> Result<Value, String> {
                     }
                 }
             }
+            "trainedWords" => {
+                if let Some(words) = val.as_array() {
+                    let kept: Vec<Value> = words
+                        .iter()
+                        .filter_map(|word| word.as_str())
+                        .map(str::trim)
+                        .filter(|word| {
+                            !word.is_empty() && !looks_secret_text(word) && word.len() <= 240
+                        })
+                        .take(8)
+                        .map(|word| json!(word))
+                        .collect();
+                    if !kept.is_empty() {
+                        out.insert("trainedWords".into(), json!(kept));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    if !out.contains_key("triggerWord") {
+        if let Some(word) = out
+            .get("trainedWords")
+            .and_then(|v| v.as_array())
+            .and_then(|words| words.first())
+            .and_then(|v| v.as_str())
+        {
+            out.insert("triggerWord".into(), json!(word));
         }
     }
     if !out.contains_key("scale") && pin {

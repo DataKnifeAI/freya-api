@@ -994,8 +994,195 @@ fn stamp_gen_args(args: &mut Value, message: &str) {
     if crate::genmeta::wants_reuse(message) {
         obj.insert("reuse".into(), json!(true));
     }
+    if let Some(n) = crate::draft::counted_variation(message) {
+        obj.insert("quantity".into(), json!(crate::genmeta::clamp_quantity(n)));
+        obj.insert(
+            "seriesCount".into(),
+            json!(crate::genmeta::clamp_quantity(n)),
+        );
+    }
     if patch.any() {
         obj.insert("persistMeta".into(), json!(true));
+    }
+}
+
+fn replace_complete_ci(text: &str, from: &str, to: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = from.to_ascii_lowercase();
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut start = 0;
+    let bytes = lower.as_bytes();
+    while let Some(rel) = lower[start..].find(&needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + needle.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            out.push_str(&text[start..idx]);
+            out.push_str(to);
+            start = end;
+        } else {
+            let ch = text[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[start..idx + ch]);
+            start = idx + ch;
+        }
+    }
+    out.push_str(&text[start..]);
+    out
+}
+
+fn select_alternative(scene: &str, keep: &str, drop: &str) -> String {
+    let lower = scene.to_ascii_lowercase();
+    let keep_l = keep.to_ascii_lowercase();
+    let drop_l = drop.to_ascii_lowercase();
+    for joiner in [", no, a ", ", no, an ", ", no ", " no, a ", " no, "] {
+        let forward = format!("{drop_l}{joiner}{keep_l}");
+        let reverse = format!("{keep_l}{joiner}{drop_l}");
+        if let Some(idx) = lower.find(&forward) {
+            return format!("{}{}{}", &scene[..idx], keep, &scene[idx + forward.len()..]);
+        }
+        if let Some(idx) = lower.find(&reverse) {
+            return format!("{}{}{}", &scene[..idx], keep, &scene[idx + reverse.len()..]);
+        }
+    }
+    for joiner in [" or a ", " or an ", " or the ", " or "] {
+        let forward = format!("{keep_l}{joiner}{drop_l}");
+        let reverse = format!("{drop_l}{joiner}{keep_l}");
+        if let Some(idx) = lower.find(&forward) {
+            return format!("{}{}{}", &scene[..idx], keep, &scene[idx + forward.len()..]);
+        }
+        if let Some(idx) = lower.find(&reverse) {
+            return format!("{}{}{}", &scene[..idx], keep, &scene[idx + reverse.len()..]);
+        }
+    }
+    replace_complete_ci(scene, drop, keep)
+}
+
+fn replace_ci(text: &str, from: &str, to: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = from.to_ascii_lowercase();
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let Some(idx) = lower.find(&needle) else {
+        return text.to_string();
+    };
+    format!("{}{}{}", &text[..idx], to, &text[idx + from.len()..])
+}
+
+fn pin_hints(loras: &[LoraIn]) -> Vec<crate::draft::PinHint> {
+    loras
+        .iter()
+        .map(|lora| crate::draft::PinHint {
+            name: lora.name.clone(),
+            scale: lora.scale as f64,
+            path: lora.path.clone(),
+            trigger_word: lora.trigger_word.clone(),
+            subject: lora.subject.clone(),
+            kind: lora.kind.clone(),
+        })
+        .collect()
+}
+
+fn hydrate_pin_hints(loras: &mut [LoraIn], session: Option<&Value>) {
+    let Some(cards) = session
+        .and_then(|s| s.get("pinnedLoras"))
+        .and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    for lora in loras.iter_mut() {
+        let path_match = cards
+            .iter()
+            .find(|card| {
+                let path = card.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let version = card.get("versionId").and_then(|v| v.as_i64());
+                lora.version_id.is_some()
+                    && version == lora.version_id
+                    && lora
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| !path.is_empty() && p.eq_ignore_ascii_case(path))
+            })
+            .or_else(|| {
+                cards.iter().find(|card| {
+                    let path = card.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let version = card.get("versionId").and_then(|v| v.as_i64());
+                    version.is_none()
+                        && lora
+                            .path
+                            .as_deref()
+                            .is_some_and(|p| !path.is_empty() && p.eq_ignore_ascii_case(path))
+                })
+            });
+        let version_match = cards.iter().find(|card| {
+            let version = card.get("versionId").and_then(|v| v.as_i64());
+            lora.version_id.is_some() && version == lora.version_id
+        });
+        let name_matches: Vec<_> = cards
+            .iter()
+            .filter(|card| {
+                let name = card.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                !name.is_empty() && name.eq_ignore_ascii_case(&lora.name)
+            })
+            .collect();
+        let Some(card) = path_match.or(version_match).or_else(|| {
+            (name_matches.len() == 1)
+                .then(|| name_matches[0])
+                .filter(|card| {
+                    let version = card.get("versionId").and_then(|v| v.as_i64());
+                    let path = card.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let path_ok = lora.path.as_deref().is_none_or(|p| {
+                        p.is_empty() || path.is_empty() || p.eq_ignore_ascii_case(path)
+                    });
+                    path_ok
+                        && (lora.version_id.is_none()
+                            || version.is_none()
+                            || version == lora.version_id)
+                })
+        }) else {
+            continue;
+        };
+        if lora.trigger_word.as_deref().unwrap_or("").trim().is_empty() {
+            lora.trigger_word = card
+                .get("triggerWord")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    card.get("trainedWords")
+                        .and_then(|v| v.as_array())
+                        .and_then(|words| {
+                            words.iter().find_map(|word| {
+                                word.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                        })
+                });
+        }
+        if lora.subject.as_deref().unwrap_or("").trim().is_empty() {
+            lora.subject = card
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if lora.kind.as_deref().unwrap_or("").trim().is_empty() {
+            lora.kind = card
+                .get("kind")
+                .or_else(|| card.get("modelType"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
     }
 }
 
@@ -2301,8 +2488,16 @@ async fn execute_chat_action(
             }
         }
         "generate_image" => {
-            let prompt = action
-                .args
+            let clean_args = action.args.clone();
+            let mut args = clean_args.clone();
+            let settings_prompt = clean_args
+                .get("prompt")
+                .and_then(|p| p.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
+            let prompt = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
@@ -2316,19 +2511,21 @@ async fn execute_chat_action(
                 });
             }
             let backend_choice = chat_generate_backend(state, pinned, backend).await;
-            let req = image_generate_request(
-                prompt.to_string(),
-                &action.args,
+            let mut req = image_generate_request(
+                settings_prompt.clone(),
+                &args,
                 backend_choice.clone(),
                 resolve_action_image_model(image_model, &backend_choice),
-                style_ref_from_args(&action.args),
+                style_ref_from_args(&args),
                 pinned.to_vec(),
             );
+            let _ = prompt;
+            req.prompt = settings_prompt;
             match run_generate(state, req).await {
                 Ok(result) => json!({
                     "type": ty,
                     "status": "executed",
-                    "args": action.args,
+                    "args": clean_args,
                     "result": result
                 }),
                 Err(e) => {
@@ -2336,15 +2533,27 @@ async fn execute_chat_action(
                     json!({
                         "type": ty,
                         "status": "error",
-                        "args": action.args,
+                        "args": clean_args,
                         "error": msg
                     })
                 }
             }
         }
         "generate_video" => {
-            let prompt = action
-                .args
+            let args = action.args.clone();
+            if args.get("startFrame").is_some_and(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            }) {
+                return json!({
+                    "type": ty,
+                    "status": "error",
+                    "args": args,
+                    "error": "start frame video is not supported by the current backends"
+                });
+            }
+            let prompt = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
@@ -2357,8 +2566,7 @@ async fn execute_chat_action(
                     "error": "missing prompt"
                 });
             }
-            let modality = action
-                .args
+            let modality = args
                 .get("modality")
                 .and_then(|m| m.as_str())
                 .unwrap_or("video")
@@ -2366,14 +2574,14 @@ async fn execute_chat_action(
             let backend_choice = chat_generate_backend(state, pinned, backend).await;
             let mut req = image_generate_request(
                 prompt.to_string(),
-                &action.args,
+                &args,
                 backend_choice,
                 video_model.map(str::to_string),
-                style_ref_from_args(&action.args),
+                style_ref_from_args(&args),
                 vec![],
             );
             req.modality = Some(modality);
-            req.duration = action.args.get("duration").and_then(|d| d.as_i64());
+            req.duration = args.get("duration").and_then(|d| d.as_i64());
             if req.model.as_deref() == Some("auto") {
                 req.model = None;
             }
@@ -2381,7 +2589,7 @@ async fn execute_chat_action(
                 Ok(result) => json!({
                     "type": ty,
                     "status": "executed",
-                    "args": action.args,
+                    "args": args,
                     "result": result
                 }),
                 Err(e) => {
@@ -2389,16 +2597,19 @@ async fn execute_chat_action(
                     json!({
                         "type": ty,
                         "status": "error",
-                        "args": action.args,
+                        "args": args,
                         "error": msg
                     })
                 }
             }
         }
         "run_session" => {
-            let goal = action
-                .args
+            let clean_args = action.args.clone();
+            let mut args = clean_args.clone();
+            crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
+            let goal = clean_args
                 .get("goal")
+                .or_else(|| clean_args.get("prompt"))
                 .and_then(|g| g.as_str())
                 .unwrap_or("explore the scene")
                 .trim();
@@ -2410,8 +2621,25 @@ async fn execute_chat_action(
                     .await
                     .alignment_prefs()
                     .local_adult_passthrough();
-            let batch: Vec<String> = if local_passthrough {
-                Vec::new()
+            let exact = args
+                .get("enhance")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("off"));
+            let batch: Vec<String> = if local_passthrough || exact {
+                if exact {
+                    let n = args
+                        .get("seriesCount")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| {
+                            crate::genmeta::clamp_quantity(u32::try_from(n).unwrap_or(u32::MAX))
+                                as usize
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                    vec![goal.to_string(); n]
+                } else {
+                    Vec::new()
+                }
             } else {
                 let system = load_instruction_toned(state, "session").await;
                 let or = state.openrouter.read().await;
@@ -2436,7 +2664,7 @@ async fn execute_chat_action(
                     Err(_) => vec![],
                 }
             };
-            let prompts = if batch.is_empty() {
+            let mut prompts = if batch.is_empty() {
                 vec![
                     format!("{goal} — wide establishing shot."),
                     format!("{goal} — closer framing."),
@@ -2445,17 +2673,116 @@ async fn execute_chat_action(
             } else {
                 batch
             };
-            let session_style = style_ref_from_args(&action.args);
+            if let Some(n) = args.get("seriesCount").and_then(|v| v.as_u64()) {
+                let n =
+                    crate::genmeta::clamp_quantity(u32::try_from(n).unwrap_or(u32::MAX)) as usize;
+                while prompts.len() < n {
+                    prompts.push(format!("{goal} — variation {}.", prompts.len() + 1));
+                }
+                prompts.truncate(n);
+            }
+            let persist_series = match args.get("persistMeta").and_then(|v| v.as_bool()) {
+                Some(flag) => flag,
+                None => crate::genmeta::patch_from_value(&clean_args).any(),
+            };
+            let mut series_args = args.clone();
+            if let Some(obj) = series_args.as_object_mut() {
+                obj.insert("quantity".into(), json!(1));
+                obj.insert("persistMeta".into(), json!(false));
+                obj.insert("reuse".into(), json!(false));
+                obj.insert("reuseMeta".into(), json!(false));
+            }
+            let reuse_series = args.get("reuseMeta").and_then(|v| v.as_bool()) == Some(true)
+                || args.get("reuse").and_then(|v| v.as_bool()) == Some(true)
+                || crate::genmeta::wants_reuse(goal)
+                || crate::genmeta::wants_reuse(
+                    clean_args
+                        .get("goal")
+                        .and_then(|g| g.as_str())
+                        .unwrap_or(""),
+                );
+            if reuse_series {
+                let last = match state.gallery.latest_generation().await {
+                    Ok(last) => last,
+                    Err(error) => {
+                        return json!({
+                            "type": ty,
+                            "status": "error",
+                            "args": action.args,
+                            "error": format!("reuse lookup failed: {error}")
+                        });
+                    }
+                };
+                if let Some(last) = last {
+                    if let Some(obj) = series_args.as_object_mut() {
+                        if let Some(steps) = last.steps {
+                            obj.entry("steps").or_insert(json!(steps));
+                        }
+                        if let Some(cfg) = last.cfg {
+                            if !obj.contains_key("cfg")
+                                && !obj.contains_key("guidanceScale")
+                                && !obj.contains_key("guidance")
+                            {
+                                obj.insert("cfg".into(), json!(cfg));
+                            }
+                        }
+                        if let Some(sampler) = last.sampler.clone() {
+                            obj.entry("sampler").or_insert(json!(sampler));
+                        }
+                        if let Some(size) = last.size.clone() {
+                            obj.entry("size").or_insert(json!(size));
+                        }
+                        if let Some(seed) = last.seed {
+                            obj.entry("seed").or_insert(json!(seed));
+                        }
+                        if let Some(clip) = last.clip_skip {
+                            if !obj.contains_key("clipSkip") && !obj.contains_key("clip_skip") {
+                                obj.insert("clipSkip".into(), json!(clip));
+                            }
+                        }
+                        if !obj.contains_key("negativePrompt")
+                            && !obj.contains_key("negative_prompt")
+                        {
+                            obj.insert(
+                                "negativePrompt".into(),
+                                json!(last.negative_prompt.clone().unwrap_or_default()),
+                            );
+                        }
+                    }
+                }
+            }
+            if persist_series {
+                let mut settings_args = clean_args.clone();
+                if let Some(obj) = settings_args.as_object_mut() {
+                    obj.remove("quantity");
+                    obj.insert("persistMeta".into(), json!(true));
+                }
+                let settings_req = image_generate_request(
+                    clean_args
+                        .get("goal")
+                        .and_then(|g| g.as_str())
+                        .unwrap_or(goal)
+                        .to_string(),
+                    &settings_args,
+                    backend_choice.clone(),
+                    resolve_action_image_model(image_model, &backend_choice),
+                    style_ref_from_args(&settings_args),
+                    pinned.to_vec(),
+                );
+                persist_series_settings(state, &settings_req).await;
+            }
+            let session_style = style_ref_from_args(&series_args);
             let mut results = Vec::new();
             for p in &prompts {
-                let req = image_generate_request(
+                let mut req = image_generate_request(
                     p.clone(),
-                    &action.args,
+                    &series_args,
                     backend_choice.clone(),
                     resolve_action_image_model(image_model, &backend_choice),
                     session_style.clone(),
                     pinned.to_vec(),
                 );
+                req.reuse_meta = Some(false);
                 match run_generate(state, req).await {
                     Ok(r) => results.push(r),
                     Err(e) => {
@@ -3837,6 +4164,19 @@ fn lora_from_pin_value(v: &Value) -> Option<LoraIn> {
             .get("modelId")
             .and_then(|x| json_i64(Some(x)))
             .or_else(|| v.get("id").and_then(|x| json_i64(Some(x)))),
+        trigger_word: v
+            .get("triggerWord")
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
+        subject: v
+            .get("subject")
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
+        kind: v
+            .get("kind")
+            .or_else(|| v.get("modelType"))
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -4538,6 +4878,7 @@ async fn chat_run(
 ) -> ApiResult<serde_json::Value> {
     phase.emit("Thinking");
     req.loras = session_lora_pins(std::mem::take(&mut req.loras));
+    hydrate_pin_hints(&mut req.loras, req.session.as_ref());
     let mode = req
         .automation_mode
         .as_deref()
@@ -4673,6 +5014,34 @@ async fn chat_run(
     // Session generate draft (interview / direct / iterate).
     let session_draft_value = req.session.as_ref().and_then(|s| s.get("draft"));
     let mut draft = crate::draft::GenerateDraft::from_value(session_draft_value);
+    let answered_topic_now = req
+        .answered_topic
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let conflict_pending = draft
+        .interview
+        .pending
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("pin-conflict"))
+        || answered_topic_now == "pin-conflict";
+    let choice_pending = draft
+        .interview
+        .pending
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("subject-choice"))
+        || answered_topic_now == "subject-choice";
+    let waiver_note = draft.interview.notes.clone().unwrap_or_default();
+    let waiver_pin = pin_hints(&req.loras)
+        .iter()
+        .find_map(crate::draft::pin_character_subject)
+        .unwrap_or_default();
+    let mut pin_waived = waiver_note.contains(&format!(
+        "pin-waived:{}|{}",
+        waiver_pin,
+        draft.prompt.trim()
+    ));
     // Soft-recover when the client lost draft persistence: seed prompt from session goal.
     if draft.prompt.trim().is_empty() {
         if let Some(goal) = req
@@ -4735,7 +5104,7 @@ async fn chat_run(
     }
     let heuristic_flow = flow;
 
-    let (mut reply, planned) = if req.confirm && !req.actions.is_empty() {
+    let (mut reply, mut planned) = if req.confirm && !req.actions.is_empty() {
         (
             "Running the confirmed actions.".to_string(),
             req.actions
@@ -4974,7 +5343,12 @@ async fn chat_run(
                 && (heuristic_generate
                     || crate::draft::ready_syntax(&req.message)
                     || crate::draft::looks_like_scene_brief(&req.message)
-                    || crate::draft::wants_generate_anyway(&req.message))
+                    || crate::draft::wants_generate_anyway(&req.message)
+                    || crate::draft::icon_ask_with_subject(&req.message)
+                    || crate::draft::locked_logo_ask(&req.message)
+                    || (crate::draft::user_subject_for_ready(&req.message).is_some()
+                        && (req.message.to_ascii_lowercase().contains("portrait")
+                            || req.message.to_ascii_lowercase().contains("exact words"))))
             {
                 // keep heuristic generate/iterate
             } else {
@@ -5083,6 +5457,232 @@ async fn chat_run(
     // A readiness patch must not leave an open request ready with no topics.
     crate::draft::ensure_open_interview_topics(&mut draft, &req.message);
 
+    let mut conflict_answered_now = false;
+    if conflict_pending && !req.message.trim().is_empty() {
+        let lower = req.message.to_ascii_lowercase();
+        let hints = pin_hints(&req.loras);
+        let scene = draft_before_patch.prompt.clone();
+        let conflict = crate::draft::pin_subject_conflict(&scene, &scene, &hints)
+            .or_else(|| crate::draft::pin_subject_conflict(&req.message, &scene, &hints));
+        if !scene.trim().is_empty() {
+            draft.prompt = scene.clone();
+        }
+        let names_new_subject =
+            crate::draft::user_subject_for_ready(&req.message).is_some_and(|subject| {
+                conflict
+                    .as_ref()
+                    .is_some_and(|open| subject != open.user_subject && subject != open.pin_subject)
+            });
+        if names_new_subject && !req.message.trim().is_empty() {
+            draft.prompt = req.message.trim().to_string();
+        }
+        let custom = answered_topic_now == "pin-conflict"
+            && !names_new_subject
+            && !lower.contains("instead")
+            && !crate::router::message_is_chat_not_media(&req.message)
+            && !crate::draft::wants_generate_anyway(&req.message);
+        let recognized = lower.trim() == "unpin"
+            || lower.trim() == "unpin the lora"
+            || lower.trim() == "in that style"
+            || conflict
+                .as_ref()
+                .is_some_and(|c| lower.trim() == format!("{} in that style", c.user_subject))
+            || conflict
+                .as_ref()
+                .is_some_and(|c| lower.contains(&c.user_subject) || lower.contains(&c.pin_subject))
+            || custom;
+        let unpin_answer = lower.trim() == "unpin" || lower.trim() == "unpin the lora";
+        if recognized && unpin_answer {
+            pin_waived = true;
+            let pin = conflict
+                .as_ref()
+                .map(|c| c.pin_subject.clone())
+                .unwrap_or_default();
+            draft.interview.notes = Some(format!("pin-waived:{}|{}", pin, draft.prompt.trim()));
+            crate::draft::mark_topic_answered(&mut draft, "pin-conflict");
+            conflict_answered_now = true;
+        } else if recognized
+            && conflict
+                .as_ref()
+                .is_some_and(|c| lower.trim() == format!("{} instead", c.pin_subject))
+        {
+            if let Some(subject) = conflict
+                .as_ref()
+                .map(|c| c.pin_subject.clone())
+                .or_else(|| hints.iter().find_map(crate::draft::pin_character_subject))
+            {
+                if let Some(user) = conflict.as_ref().map(|c| c.user_subject.clone()) {
+                    if draft.prompt.to_ascii_lowercase().contains(&user) {
+                        draft.prompt = replace_ci(&draft.prompt, &user, &subject);
+                    } else {
+                        draft.prompt = subject;
+                    }
+                } else {
+                    draft.prompt = subject;
+                }
+            }
+            crate::draft::mark_topic_answered(&mut draft, "pin-conflict");
+            conflict_answered_now = true;
+        } else if recognized && !crate::draft::wants_generate_anyway(&req.message) {
+            if lower.contains("in that style") {
+                let scene = draft_before_patch.prompt.trim();
+                let user = conflict
+                    .as_ref()
+                    .map(|c| c.user_subject.as_str())
+                    .unwrap_or("");
+                if !scene.is_empty()
+                    && (user.is_empty() || scene.to_ascii_lowercase().contains(user))
+                {
+                    draft.prompt = draft_before_patch.prompt.clone();
+                } else if draft.prompt.trim().is_empty() && !user.is_empty() {
+                    draft.prompt = user.to_string();
+                }
+            } else if custom && !lower.contains("in that style") {
+                let custom_subject = req.message.trim().to_string();
+                if !custom_subject.is_empty() {
+                    let user = conflict
+                        .as_ref()
+                        .map(|c| c.user_subject.clone())
+                        .unwrap_or_default();
+                    if !user.is_empty() && draft.prompt.to_ascii_lowercase().contains(&user) {
+                        draft.prompt = replace_ci(&draft.prompt, &user, &custom_subject);
+                    } else if draft.prompt.trim().is_empty() {
+                        draft.prompt = custom_subject;
+                    }
+                }
+            }
+            if let Some(conflict) = conflict.as_ref() {
+                let accepted = crate::draft::user_subject_for_ready(&draft.prompt)
+                    .unwrap_or_else(|| conflict.user_subject.clone());
+                draft.interview.notes = Some(format!(
+                    "pin-conflict-resolved:{}|{}",
+                    conflict.pin_subject, accepted
+                ));
+            }
+            crate::draft::mark_topic_answered(&mut draft, "pin-conflict");
+            conflict_answered_now = true;
+        }
+        if conflict_answered_now {
+            draft
+                .interview
+                .pending
+                .retain(|t| !t.eq_ignore_ascii_case("pin-conflict"));
+            crate::draft::scrub_answered_from_pending(&mut draft);
+            if draft.interview.pending.is_empty()
+                || crate::draft::wants_generate_anyway(&req.message)
+            {
+                flow = crate::draft::Flow::Generate;
+                draft.status = "ready".into();
+            } else {
+                flow = crate::draft::Flow::Interview;
+                draft.status = "interviewing".into();
+                planned.retain(|action| {
+                    !matches!(
+                        action.action_type.as_str(),
+                        "generate_image" | "generate_video" | "run_session"
+                    )
+                });
+            }
+            for action in &mut planned {
+                if matches!(
+                    action.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                ) {
+                    if let Some(obj) = action.args.as_object_mut() {
+                        if obj.contains_key("prompt") {
+                            obj.insert("prompt".into(), json!(draft.prompt.clone()));
+                        }
+                        if obj.contains_key("goal") {
+                            obj.insert("goal".into(), json!(draft.prompt.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let choice_topic = if choice_pending {
+        Some("subject-choice")
+    } else {
+        None
+    };
+    if let Some(topic) = choice_topic {
+        if !req.message.trim().is_empty() && !crate::draft::wants_generate_anyway(&req.message) {
+            let offered = draft_before_patch
+                .interview
+                .notes
+                .as_deref()
+                .and_then(|notes| notes.strip_prefix("subject-choice-offered:"))
+                .and_then(|rest| rest.split_once('|'))
+                .map(|(first, second)| (first.to_string(), second.to_string()));
+            let pair = offered
+                .or_else(|| crate::draft::correction_subject_pair(&draft_before_patch.prompt))
+                .or_else(|| crate::draft::either_subject_pair(&draft_before_patch.prompt))
+                .or_else(|| crate::draft::correction_subject_pair(&draft.prompt))
+                .or_else(|| crate::draft::either_subject_pair(&draft.prompt));
+            let lower = req.message.to_ascii_lowercase();
+            let custom = answered_topic_now == "subject-choice"
+                && !crate::router::message_is_chat_not_media(&req.message);
+            let recognized = pair
+                .as_ref()
+                .is_some_and(|(first, second)| lower.contains(first) || lower.contains(second))
+                || custom;
+            if recognized {
+                if let Some((first, second)) = pair.clone() {
+                    let trimmed = req.message.trim().to_ascii_lowercase();
+                    let source = if draft.prompt.to_ascii_lowercase().contains(&first)
+                        || draft.prompt.to_ascii_lowercase().contains(&second)
+                    {
+                        draft.prompt.clone()
+                    } else {
+                        draft_before_patch.prompt.clone()
+                    };
+                    if trimmed == second.to_ascii_lowercase()
+                        || (lower.contains(&second) && !lower.contains(&first))
+                    {
+                        draft.prompt = select_alternative(&source, &second, &first);
+                    } else if trimmed == first.to_ascii_lowercase()
+                        || (lower.contains(&first) && !lower.contains(&second))
+                    {
+                        draft.prompt = select_alternative(&source, &first, &second);
+                    } else if custom {
+                        draft.prompt = req.message.trim().to_string();
+                    }
+                    draft.interview.notes =
+                        Some(format!("subject-choice-resolved:{first}|{second}"));
+                }
+                crate::draft::mark_topic_answered(&mut draft, topic);
+                draft
+                    .interview
+                    .pending
+                    .retain(|pending| !pending.eq_ignore_ascii_case(topic));
+                if draft.interview.pending.is_empty() {
+                    flow = crate::draft::Flow::Generate;
+                    draft.status = "ready".into();
+                } else {
+                    flow = crate::draft::Flow::Interview;
+                    draft.status = "interviewing".into();
+                }
+                conflict_answered_now = true;
+                for action in &mut planned {
+                    if matches!(
+                        action.action_type.as_str(),
+                        "generate_image" | "generate_video" | "run_session"
+                    ) {
+                        if let Some(obj) = action.args.as_object_mut() {
+                            if obj.contains_key("prompt") {
+                                obj.insert("prompt".into(), json!(draft.prompt.clone()));
+                            }
+                            if obj.contains_key("goal") {
+                                obj.insert("goal".into(), json!(draft.prompt.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
     // bare_ack_after_image was computed from the incoming session draft (pre-apply).
     let mut planned: Vec<PlannedAction> = if req.confirm {
@@ -5179,6 +5779,7 @@ async fn chat_run(
             flow,
             crate::draft::Flow::Iterate | crate::draft::Flow::Generate
         )
+        && draft.interview.pending.is_empty()
         && !bare_ack_after_image
         && !crate::draft::looks_like_asset_tool_intent(&req.message)
         && !planned.iter().any(|a| {
@@ -5192,6 +5793,9 @@ async fn chat_run(
             || crate::draft::looks_like_scene_brief(&req.message)
             || crate::genmeta::wants_reuse(&req.message)
             || crate::draft::wants_generate_anyway(&req.message)
+            || crate::draft::icon_ask_with_subject(&req.message)
+            || crate::draft::locked_logo_ask(&req.message)
+            || crate::draft::ready_subject_ask(&req.message)
             || (draft.is_ready_status() && crate::draft::is_ready_confirm(&req.message)))
         && !crate::router::message_is_chat_not_media(&req.message)
     {
@@ -5327,9 +5931,445 @@ async fn chat_run(
         Vec::new()
     };
 
+    let pin_hints_now = pin_hints(&req.loras);
+    let resolved_note = draft.interview.notes.clone().unwrap_or_default();
+    let current_conflict = if conflict_answered_now {
+        crate::draft::pin_subject_conflict(&draft.prompt, &draft.prompt, &pin_hints_now)
+    } else {
+        crate::draft::pin_subject_conflict(&req.message, &draft.prompt, &pin_hints_now)
+    };
+    let same_resolved = current_conflict.as_ref().is_some_and(|conflict| {
+        resolved_note
+            .split("pin-conflict-resolved:")
+            .nth(1)
+            .is_some_and(|saved| {
+                saved.trim() == format!("{}|{}", conflict.pin_subject, conflict.user_subject)
+            })
+    });
+    if pin_waived && !req.confirm && !conflict_answered_now {
+        let waiver_pin = pin_hints_now
+            .iter()
+            .find_map(crate::draft::pin_character_subject)
+            .unwrap_or_default();
+        pin_waived = resolved_note.contains(&format!(
+            "pin-waived:{}|{}",
+            waiver_pin,
+            draft.prompt.trim()
+        ));
+    }
+    let open_conflict = if (crate::draft::topic_already_answered(&draft, "pin-conflict")
+        && same_resolved)
+        || crate::draft::wants_generate_anyway(&req.message)
+        || req.confirm
+        || pin_waived
+        || bare_ack_after_image
+    {
+        None
+    } else {
+        current_conflict.clone()
+    };
+    let mut conflict_question = None;
+    let offered_pair = crate::draft::correction_subject_pair(&req.message)
+        .or_else(|| crate::draft::correction_subject_pair(&draft.prompt))
+        .or_else(|| crate::draft::either_subject_pair(&req.message))
+        .or_else(|| crate::draft::either_subject_pair(&draft.prompt));
+    let choice_resolved = offered_pair.as_ref().is_some_and(|(first, second)| {
+        draft.interview.notes.as_deref().is_some_and(|notes| {
+            notes.contains(&format!("subject-choice-resolved:{first}|{second}"))
+        })
+    });
+    let choice_open = (!crate::draft::topic_already_answered(&draft, "subject-choice")
+        || !choice_resolved)
+        && !crate::draft::wants_generate_anyway(&req.message)
+        && !req.confirm
+        && open_conflict.is_none();
+    if choice_open {
+        let source = if draft.prompt.trim().is_empty() {
+            req.message.as_str()
+        } else {
+            draft.prompt.as_str()
+        };
+        let pair = crate::draft::correction_subject_pair(&req.message)
+            .or_else(|| crate::draft::correction_subject_pair(source))
+            .map(|pair| ("correction", pair))
+            .or_else(|| {
+                crate::draft::either_subject_pair(&req.message)
+                    .or_else(|| crate::draft::either_subject_pair(source))
+                    .map(|pair| ("either", pair))
+            });
+        if let Some((kind, (first, second))) = pair {
+            planned.retain(|a| {
+                !matches!(
+                    a.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                )
+            });
+            flow = crate::draft::Flow::Interview;
+            draft.status = "interviewing".into();
+            if draft.prompt.trim().is_empty() {
+                draft.prompt = req.message.clone();
+            }
+            if !draft
+                .interview
+                .pending
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("subject-choice"))
+            {
+                draft.interview.pending.insert(0, "subject-choice".into());
+            }
+            let text = if kind == "correction" {
+                format!("Keep {first}, or switch to {second}?")
+            } else {
+                format!("Draw {first}, or {second}?")
+            };
+            reply = text.clone();
+            draft.interview.notes = Some(format!("subject-choice-offered:{first}|{second}"));
+            conflict_question = Some(crate::draft::subject_choice_question(
+                "subject-choice",
+                &first,
+                &second,
+                &text,
+            ));
+        }
+    }
+    if let Some(conflict) = open_conflict.as_ref() {
+        planned.retain(|a| {
+            !matches!(
+                a.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            )
+        });
+        flow = crate::draft::Flow::Interview;
+        draft.status = "interviewing".into();
+        if !draft
+            .interview
+            .pending
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("pin-conflict"))
+        {
+            draft.interview.pending.insert(0, "pin-conflict".into());
+        }
+        reply = format!(
+            "The pinned character is {}, and the subject is {}. Which should we draw?",
+            conflict.pin_subject, conflict.user_subject
+        );
+        conflict_question = Some(crate::draft::pin_conflict_question(conflict));
+    } else if crate::draft::wants_generate_anyway(&req.message) {
+        if let Some(conflict) =
+            crate::draft::pin_subject_conflict(&draft.prompt, &draft.prompt, &pin_hints_now)
+        {
+            reply = format!(
+                "{reply} The pin stays on as a look; the subject stays {}.",
+                conflict.user_subject
+            );
+        }
+    }
+    if pin_waived {
+        reply = format!(
+            "{reply} The pin is set aside, and the subject stays {}.",
+            draft.prompt
+        );
+    } else if conflict_answered_now && reply.trim().is_empty() {
+        reply = "On it — I’ll make that image for you.".into();
+    }
+
+    if crate::draft::start_frame_id(req.session.as_ref()).is_some()
+        && conflict_question.is_none()
+        && (req.confirm
+            || crate::draft::looks_like_start_frame_motion(&req.message)
+            || matches!(
+                crate::router::direct_media_ask(&req.message),
+                crate::router::DirectMedia::Video | crate::router::DirectMedia::Gif
+            )
+            || draft.modality.eq_ignore_ascii_case("video")
+            || draft.modality.eq_ignore_ascii_case("gif"))
+        && planned.iter().any(|action| {
+            action.action_type == "generate_video"
+                || (!req.confirm
+                    && matches!(
+                        action.action_type.as_str(),
+                        "generate_image" | "run_session"
+                    )
+                    && crate::draft::looks_like_start_frame_motion(&req.message))
+        })
+        && (req.confirm || !crate::router::message_is_chat_not_media(&req.message))
+        && !crate::draft::looks_like_asset_tool_intent(&req.message)
+        && (req.confirm
+            || (crate::router::direct_media_ask(&req.message)
+                != crate::router::DirectMedia::Picture
+                && !req.message.to_ascii_lowercase().starts_with("draw ")))
+    {
+        if req.confirm {
+            planned.retain(|a| a.action_type != "generate_video");
+        } else {
+            planned.retain(|a| {
+                !matches!(
+                    a.action_type.as_str(),
+                    "generate_image" | "generate_video" | "run_session"
+                )
+            });
+            flow = crate::draft::Flow::Interview;
+        }
+        if !req.confirm
+            || !planned
+                .iter()
+                .any(|action| action.action_type == "generate_video")
+        {
+            reply = "Start-frame video is not supported by the current backends.".into();
+        }
+    }
+
+    if crate::draft::icon_ask_with_subject(&req.message)
+        || crate::draft::locked_logo_ask(&req.message)
+    {
+        let lower = req.message.to_ascii_lowercase();
+        let wide = lower.contains("16:9")
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "wide");
+        let size = if wide { "1344x768" } else { "1024x1024" };
+        let mut used = String::new();
+        for action in &mut planned {
+            if matches!(
+                action.action_type.as_str(),
+                "generate_image" | "run_session"
+            ) {
+                if let Some(obj) = action.args.as_object_mut() {
+                    let explicit = crate::genmeta::patch_from_message(&req.message).size;
+                    if let Some(explicit) = explicit {
+                        obj.insert("size".into(), json!(explicit));
+                    } else if wide {
+                        obj.insert("size".into(), json!(size));
+                    } else if lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|w| w == "square")
+                    {
+                        obj.insert("size".into(), json!("1024x1024"));
+                    } else {
+                        obj.entry("size").or_insert(json!(size));
+                    }
+                    if used.is_empty() {
+                        used = obj
+                            .get("size")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(size)
+                            .to_string();
+                    }
+                }
+            }
+        }
+        if used == "1024x1024" && !reply.to_ascii_lowercase().contains("square") {
+            reply = format!("{reply} Square, since no aspect was named.");
+        }
+    }
+    if crate::draft::locked_logo_ask(&req.message) {
+        // Quoted logo text stays in the prompt; do not open a style interview.
+        draft.interview.pending.retain(|topic| {
+            topic.eq_ignore_ascii_case("pin-conflict")
+                || topic.eq_ignore_ascii_case("subject-choice")
+        });
+        draft.enhance = Some("off".into());
+        for action in &mut planned {
+            if matches!(
+                action.action_type.as_str(),
+                "generate_image" | "run_session"
+            ) {
+                if let Some(obj) = action.args.as_object_mut() {
+                    obj.insert("enhance".into(), json!("off"));
+                }
+            }
+        }
+    }
+    if req.message.to_ascii_lowercase().contains("exact words") {
+        for action in &mut planned {
+            if !matches!(
+                action.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            ) {
+                continue;
+            }
+            if let Some(obj) = action.args.as_object_mut() {
+                let kept = draft.prompt.trim();
+                if !req.confirm && !kept.is_empty() {
+                    if obj.contains_key("goal") {
+                        obj.insert("goal".into(), json!(kept));
+                    }
+                    obj.insert("prompt".into(), json!(kept));
+                }
+                obj.insert("enhance".into(), json!("off"));
+            }
+        }
+        if !reply.to_ascii_lowercase().contains("wording") {
+            reply = format!("{reply} The wording was kept.");
+        }
+    }
+    if let Some(n) = crate::draft::counted_variation(&req.message) {
+        if n > 1 {
+            for action in &mut planned {
+                if action.action_type != "generate_image" {
+                    continue;
+                }
+                if let Some(prompt) = action.args.get("prompt").cloned() {
+                    if let Some(obj) = action.args.as_object_mut() {
+                        obj.entry("goal").or_insert(prompt);
+                    }
+                }
+                action.action_type = "run_session".into();
+            }
+        }
+        for action in &mut planned {
+            if matches!(
+                action.action_type.as_str(),
+                "generate_image" | "run_session"
+            ) {
+                stamp_gen_args(&mut action.args, &req.message);
+            }
+        }
+        let capped = crate::genmeta::clamp_quantity(n);
+        if n > capped && !reply.to_ascii_lowercase().contains("cap") {
+            reply = format!("{reply} Count capped at {capped}.");
+        }
+    }
+
+    if pin_waived {
+        let waived_subject = draft
+            .interview
+            .notes
+            .as_deref()
+            .and_then(|notes| notes.strip_prefix("pin-waived:"))
+            .and_then(|rest| rest.split('|').next())
+            .unwrap_or("");
+        let waived_pins: Vec<_> = req
+            .loras
+            .iter()
+            .filter(|lora| {
+                let hint = crate::draft::PinHint {
+                    name: lora.name.clone(),
+                    scale: lora.scale as f64,
+                    path: lora.path.clone(),
+                    trigger_word: lora.trigger_word.clone(),
+                    subject: lora.subject.clone(),
+                    kind: lora.kind.clone(),
+                };
+                let named = current_conflict.as_ref().is_some_and(|conflict| {
+                    match (hint.path.as_deref(), conflict.pin_path.as_deref()) {
+                        (Some(path), Some(pin_path))
+                            if !path.is_empty() && !pin_path.is_empty() =>
+                        {
+                            path == pin_path
+                        }
+                        _ => !conflict.pin_name.is_empty() && hint.name == conflict.pin_name,
+                    }
+                });
+                named
+                    || (current_conflict.is_none()
+                        && crate::draft::pin_character_subject(&hint).is_some_and(|subject| {
+                            waived_subject.is_empty() || subject == waived_subject
+                        }))
+            })
+            .cloned()
+            .collect();
+        planned.retain(|action| {
+            action.action_type != "unpin_lora"
+                || waived_pins.iter().any(|pin| {
+                    action
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|path| pin.path.as_deref() == Some(path))
+                })
+        });
+        for pin in waived_pins {
+            let pin = &pin;
+            let pin_path = pin.path.as_deref().unwrap_or("");
+            let matched = planned.iter().any(|action| {
+                action.action_type == "unpin_lora"
+                    && action
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|path| !pin_path.is_empty() && path == pin_path)
+            });
+            if !matched {
+                planned.insert(
+                    0,
+                    PlannedAction {
+                        action_type: "unpin_lora".into(),
+                        args: json!({ "name": pin.name, "path": pin.path }),
+                    },
+                );
+            }
+        }
+    }
+    let waived_pin = if pin_waived {
+        let waived_subject = draft
+            .interview
+            .notes
+            .as_deref()
+            .and_then(|notes| notes.strip_prefix("pin-waived:"))
+            .and_then(|rest| rest.split('|').next())
+            .unwrap_or("");
+        req.loras.iter().find(|lora| {
+            let hint = crate::draft::PinHint {
+                name: lora.name.clone(),
+                scale: lora.scale as f64,
+                path: lora.path.clone(),
+                trigger_word: lora.trigger_word.clone(),
+                subject: lora.subject.clone(),
+                kind: lora.kind.clone(),
+            };
+            crate::draft::pin_character_subject(&hint)
+                .is_some_and(|subject| waived_subject.is_empty() || subject == waived_subject)
+        })
+    } else {
+        None
+    };
+    let generate_pins = pin_hints_now
+        .iter()
+        .filter(|pin| {
+            waived_pin.is_none_or(|waived| {
+                let path_differs = waived
+                    .path
+                    .as_deref()
+                    .zip(pin.path.as_deref())
+                    .is_some_and(|(left, right)| left != right);
+                if path_differs {
+                    true
+                } else {
+                    pin.name != waived.name
+                }
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for action in &mut planned {
+        if matches!(
+            action.action_type.as_str(),
+            "generate_image" | "generate_video" | "run_session"
+        ) {
+            if let Some(obj) = action.args.as_object_mut() {
+                obj.insert("loras".into(), crate::draft::pin_list_value(&generate_pins));
+            }
+        }
+    }
+
     // Prefer router-resolved image model when executing generates under Auto.
     let mut env = ActionRun {
-        loras: req.loras.clone(),
+        loras: req
+            .loras
+            .iter()
+            .filter(|lora| {
+                waived_pin.is_none_or(|waived| {
+                    match (waived.path.as_deref(), lora.path.as_deref()) {
+                        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
+                            left != right
+                        }
+                        _ => lora.name != waived.name,
+                    }
+                })
+            })
+            .cloned()
+            .collect(),
         image_model: Some(resolved_image.clone()),
         video_model: Some(resolved_video.clone()),
         backend: req.backend.clone(),
@@ -5624,17 +6664,18 @@ async fn chat_run(
         )
     });
     // Interview answer chips for Workspace. Clear when generating / confirming / ready.
-    let questions =
-        if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
-            Vec::new()
-        } else {
-            crate::draft::resolve_interview_questions(
-                converse_questions.as_ref(),
-                &draft,
-                flow,
-                has_generate_action || !artifacts.is_empty(),
-            )
-        };
+    let questions = if let Some(question) = conflict_question.clone() {
+        vec![question]
+    } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
+        Vec::new()
+    } else {
+        crate::draft::resolve_interview_questions(
+            converse_questions.as_ref(),
+            &draft,
+            flow,
+            has_generate_action || !artifacts.is_empty(),
+        )
+    };
 
     Ok(json!({
         "reply": reply,
@@ -5794,6 +6835,15 @@ pub struct LoraIn {
     /// Civitai model id when known; non-numeric strings in JSON are dropped (legacy clients sent filenames).
     #[serde(default, deserialize_with = "deserialize_optional_i64")]
     pub model_id: Option<i64>,
+    /// Trigger words from the pinned card. Merged into the generate prompt, never used as the subject.
+    #[serde(default, alias = "triggerWord")]
+    pub trigger_word: Option<String>,
+    /// Character subject this pin was trained for, when the card names one.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// `character`, `style`, or another card kind. Style pins do not raise a subject conflict.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 fn one() -> f32 {
@@ -6132,12 +7182,10 @@ fn image_generate_request(
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         || crate::genmeta::wants_reuse(&prompt);
-    let persist = args
-        .get("persistMeta")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || from_args.any()
-        || from_text.any();
+    let persist = match args.get("persistMeta").and_then(|v| v.as_bool()) {
+        Some(flag) => flag,
+        None => from_args.any() || from_text.any(),
+    };
     GenerateRequest {
         prompt,
         negative_prompt: pick_s(&from_args.negative_prompt, &from_text.negative_prompt),
@@ -6358,6 +7406,43 @@ async fn recommend_current(
     crate::genmeta::recommend_from_example(None, &base, "")
 }
 
+async fn persist_series_settings(state: &AppState, req: &GenerateRequest) {
+    {
+        let mut cfg = state.config.write().await;
+        let stored = &mut cfg.studio.generation;
+        if let Some(s) = req.sampler.clone().filter(|s| !s.trim().is_empty()) {
+            stored.sampler = Some(s);
+        }
+        if let Some(c) = req.cfg {
+            stored.cfg = Some(crate::genmeta::clamp_cfg(c));
+        }
+        if let Some(s) = req.steps {
+            stored.steps = Some(crate::genmeta::clamp_steps(s));
+        }
+        if let Some(c) = req.clip_skip {
+            stored.clip_skip = Some(crate::genmeta::clamp_clip(c));
+        }
+        if let Some(n) = req.negative_prompt.clone() {
+            let t = n.trim();
+            stored.negative_prompt = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+        }
+        if let Some(seed) = req.seed {
+            stored.seed = Some(seed);
+        }
+        if let Some(sz) = req.size.as_deref().and_then(crate::genmeta::clean_size) {
+            stored.size = Some(sz);
+        }
+        stored.locked = true;
+        stored.source = Some("agent".into());
+        stored.source_label = Some("Set from chat".into());
+    }
+    let _ = state.persist_secrets().await;
+}
+
 async fn write_generation(state: &AppState, settings: &crate::genmeta::GenerationSettings) {
     {
         let mut cfg = state.config.write().await;
@@ -6558,6 +7643,9 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
                     base_model: None,
                     version_id: None,
                     model_id: None,
+                    trigger_word: None,
+                    subject: None,
+                    kind: None,
                 })
                 .collect();
         }
@@ -6583,6 +7671,10 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         None
     };
     let prepared = prepare_generation(state, &mut req, client_size, style_size).await;
+    let base_prompt = req.prompt.clone();
+    if !req.loras.is_empty() && req.backend.as_deref() == Some("local") {
+        req.prompt = crate::draft::prompt_with_pin_triggers(&req.prompt, &pin_hints(&req.loras));
+    }
     req.negative_prompt = prepared.negative.clone();
     req.seed = Some(prepared.seed);
     req.size = prepared.size.clone();
@@ -6709,6 +7801,10 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             enhanced = Some(text.clone());
             final_prompt = text;
         }
+    }
+    if req.backend.as_deref() == Some("local") {
+        final_prompt =
+            crate::draft::prompt_with_pin_triggers(&final_prompt, &pin_hints(&req.loras));
     }
 
     let modality = resolve_generate_modality(&req);
@@ -6935,6 +8031,12 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             scale: l.scale,
             model_id: l.model_id,
             version_id: l.version_id,
+            trigger_word: l
+                .trigger_word
+                .as_deref()
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(str::to_string),
         })
         .collect();
     let checkpoint = batch
@@ -6955,7 +8057,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
     for (bytes, seed) in &batch.images {
         let mut meta = ArtifactMeta {
             id: String::new(),
-            prompt: req.prompt.clone(),
+            prompt: base_prompt.clone(),
             worker_prompt: worker_prompt_stored.clone(),
             enhanced_prompt: enhanced.clone(),
             backend: batch.backend.clone(),
@@ -9404,6 +10506,9 @@ mod route_footer_tests {
                 base_model: None,
                 version_id: None,
                 model_id: None,
+                trigger_word: None,
+                subject: None,
+                kind: None,
             },
             LoraIn {
                 name: "example-lora".into(),
@@ -9412,6 +10517,9 @@ mod route_footer_tests {
                 base_model: Some("ExampleFamily".into()),
                 version_id: Some(2002),
                 model_id: Some(1001),
+                trigger_word: None,
+                subject: None,
+                kind: None,
             },
         ];
         enrich_civitai_images_args(&mut args, &pins);
@@ -9889,6 +10997,9 @@ mod route_footer_tests {
             base_model: None,
             version_id: None,
             model_id: None,
+            trigger_word: None,
+            subject: None,
+            kind: None,
         }];
         let note = note_subject_lookup(
             "On it — I'll make that image for you.\n\nI couldn't finish that generation.",
