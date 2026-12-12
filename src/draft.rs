@@ -625,6 +625,10 @@ pub fn looks_like_scene_brief(message: &str) -> bool {
     {
         return false;
     }
+    // Collaborative open requests stay interviews even when a location cue appears.
+    if looks_like_open_media_request(t) {
+        return false;
+    }
     if router::looks_like_tag_prompt(&lower) {
         return true;
     }
@@ -633,6 +637,11 @@ pub fn looks_like_scene_brief(message: &str) -> bool {
         return false;
     }
     // Visual / scene cues without requiring "generate".
+    let padded = format!(" {lower} ");
+    scene_cue_count(&padded) >= 1 || words >= 16
+}
+
+fn scene_cue_count(padded_lower: &str) -> usize {
     const CUES: &[&str] = &[
         " standing ",
         " sitting ",
@@ -642,6 +651,9 @@ pub fn looks_like_scene_brief(message: &str) -> bool {
         " at the ",
         " under ",
         " beside ",
+        " on a ",
+        " on the ",
+        " photo",
         " portrait",
         " landscape",
         " sunset",
@@ -668,8 +680,42 @@ pub fn looks_like_scene_brief(message: &str) -> bool {
         " game sprite",
         " character sheet",
     ];
+    CUES.iter().filter(|c| padded_lower.contains(*c)).count()
+}
+
+fn looks_like_finished_scene(lower: &str) -> bool {
+    let words = lower.split_whitespace().count();
     let padded = format!(" {lower} ");
-    CUES.iter().any(|c| padded.contains(c)) || words >= 16
+    let cues = scene_cue_count(&padded);
+    (words >= 12 && cues >= 2) || words >= 16
+}
+
+/// True for collaborative asks such as "let's make some images of …".
+/// These name a subject without assembling a finished scene.
+pub fn looks_like_open_media_request(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    let collaborative = lower.starts_with("let's make ")
+        || lower.starts_with("lets make ")
+        || lower.starts_with("let us make ")
+        || lower.starts_with("can we make ")
+        || lower.starts_with("could we make ")
+        || lower.contains("make some images")
+        || lower.contains("make some pictures")
+        || lower.contains("make some stills");
+    collaborative && !looks_like_scene_refinement(&lower) && !looks_like_finished_scene(&lower)
+}
+
+fn looks_like_scene_refinement(lower: &str) -> bool {
+    lower.starts_with("let's make it ")
+        || lower.starts_with("lets make it ")
+        || lower.starts_with("let us make it ")
+        || lower.starts_with("can we make it ")
+        || lower.starts_with("could we make it ")
+        || lower.starts_with("let's make them ")
+        || lower.starts_with("lets make them ")
+        || lower.starts_with("let us make them ")
+        || lower.starts_with("can we make them ")
+        || lower.starts_with("could we make them ")
 }
 
 fn is_short_subject(message: &str) -> bool {
@@ -685,7 +731,7 @@ fn is_short_subject(message: &str) -> bool {
 /// (new short subject or incomplete “help me make …” ask) — not guidance or acks.
 fn looks_like_fresh_subject(message: &str) -> bool {
     let msg = message.trim();
-    if msg.is_empty() || is_ready_confirm(msg) || looks_like_delta(msg) {
+    if msg.is_empty() || is_ready_confirm(msg) {
         return false;
     }
     if router::message_is_chat_not_media(msg) {
@@ -696,8 +742,12 @@ fn looks_like_fresh_subject(message: &str) -> bool {
         || lower.starts_with("help us ")
         || lower.starts_with("i want help")
         || lower.starts_with("can you help")
+        || looks_like_open_media_request(msg)
     {
         return true;
+    }
+    if looks_like_delta(msg) {
+        return false;
     }
     is_short_subject(msg)
 }
@@ -859,7 +909,20 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     if router::message_is_chat_not_media(msg) || looks_like_asset_tool_intent(msg) {
         return Flow::Interview;
     }
+    // A new open request is a fresh subject even when it also contains a delta cue
+    // such as "at night". Refinements like "Let's make it night" are excluded above.
+    if looks_like_open_media_request(msg) {
+        return Flow::Interview;
+    }
     if (draft.has_prior_generate() || draft.has_scene()) && looks_like_delta(msg) {
+        // Interview answers such as "make it night" stay in the interview while
+        // topics are still pending. After a finished image, the same phrasing iterates.
+        if draft.status == "interviewing"
+            && !draft.interview.pending.is_empty()
+            && !draft.has_last_artifact()
+        {
+            return Flow::Interview;
+        }
         return Flow::Iterate;
     }
     // Incomplete “help me make …” / subject-only stays in interview even when
@@ -1107,15 +1170,16 @@ pub fn apply_message_with(
                 out.prompt = msg.to_string();
                 out.interview.pending = default_pending_topics(msg);
                 out.interview.answered.clear();
+                out.last_artifact_id = None;
                 out.status = "interviewing".into();
                 let _ = complete_pending_size_topic(&mut out, has_size_patch);
             } else if !out.prompt.eq_ignore_ascii_case(msg)
-                && !looks_like_delta(msg)
                 && !prompt_already_contains(&out.prompt, msg)
-                && msg.split_whitespace().count() >= 2
+                && (msg.split_whitespace().count() >= 2 || looks_like_delta(msg))
                 && msg.split_whitespace().count() <= 24
                 && !tool_or_guidance
                 && !is_ready_confirm(msg)
+                && !genmeta::settings_command_only(msg)
             {
                 out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
                 // Short freeform answers advance the first open topic — unless the caller
@@ -1341,10 +1405,43 @@ pub fn prompt_for_generate(draft: &GenerateDraft, message: &str) -> String {
     if looks_like_asset_tool_intent(msg) || router::message_is_chat_not_media(msg) {
         return String::new();
     }
+    if wants_generate_anyway(msg) {
+        return strip_generate_anyway(msg);
+    }
     if ready_syntax(msg) || looks_like_scene_brief(msg) || msg.split_whitespace().count() >= 8 {
         return msg.to_string();
     }
     String::new()
+}
+
+fn strip_generate_anyway(message: &str) -> String {
+    let mut text = message.trim().to_string();
+    const KEYS: &[&str] = &[
+        "go ahead and generate",
+        "enough — generate",
+        "enough, generate",
+        "skip the questions",
+        "no more questions",
+        "just generate",
+        "generate anyway",
+        "generate now",
+        "that's enough",
+        "thats enough",
+        "render it now",
+        "make it now",
+    ];
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(key) = KEYS.iter().find(|k| lower.contains(*k)) else {
+            break;
+        };
+        let idx = lower.find(key).unwrap_or(0);
+        text = format!("{}{}", &text[..idx], &text[idx + key.len()..]);
+    }
+    text.trim()
+        .trim_matches(|c: char| c == ',' || c == ':' || c == '.')
+        .trim()
+        .to_string()
 }
 
 /// Build generate_image / generate_video / run_session args from draft + message.
@@ -1445,6 +1542,90 @@ mod tests {
             classify("help me make a pixel game asset slime character", &d),
             Flow::Interview
         );
+    }
+
+    #[test]
+    fn open_media_request_stays_interview() {
+        let d = GenerateDraft::default();
+        let msg = "Let's make some images of example-subject running in a race";
+        assert!(!looks_like_scene_brief(msg));
+        assert_eq!(classify(msg, &d), Flow::Interview);
+        assert_eq!(
+            classify(
+                "lets make some pictures of example-hero in a quiet room",
+                &d
+            ),
+            Flow::Interview
+        );
+        // A finished scene brief still generates. A direct draw request still generates.
+        let scene =
+            "example-subject running in a sunny race, motion blur, side view, track background";
+        assert!(looks_like_scene_brief(scene));
+        assert_eq!(classify(scene, &d), Flow::Generate);
+        assert_eq!(
+            classify("draw me a winged warrior by a canyon waterfall", &d),
+            Flow::Generate
+        );
+        assert_eq!(
+            classify(
+                "Let's make some images of example-subject running in a race. generate anyway",
+                &d
+            ),
+            Flow::Generate
+        );
+        let finished = "Let's make a small pixel-art slime monster standing in a mossy forest clearing, game asset style, front view, bright lighting";
+        assert!(!looks_like_open_media_request(finished));
+        assert_eq!(classify(finished, &d), Flow::Generate);
+    }
+
+    #[test]
+    fn open_request_after_image_starts_fresh() {
+        let d = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("example-artifact".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let msg = "Let's make some images of example-subject running in a race";
+        assert_eq!(classify(msg, &d), Flow::Interview);
+        let next = apply_message(&d, msg, Flow::Interview);
+        assert_eq!(next.prompt, msg);
+        assert_eq!(next.status, "interviewing");
+        assert!(next.last_artifact_id.is_none());
+        let night = "Let's make some images of example-castle at night";
+        assert_eq!(classify(night, &d), Flow::Interview);
+        assert_eq!(classify("Let's make it night", &d), Flow::Iterate);
+        assert_eq!(classify("Let's make them brighter", &d), Flow::Iterate);
+    }
+
+    #[test]
+    fn interview_delta_answer_is_saved() {
+        let d = GenerateDraft {
+            prompt: "Let's make some images of example-subject running in a race".into(),
+            status: "interviewing".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = apply_message(&d, "make it night", Flow::Interview);
+        assert!(next.prompt.to_ascii_lowercase().contains("make it night"));
+        assert!(!next.interview.pending.iter().any(|t| t == "setting"));
+    }
+
+    #[test]
+    fn interview_delta_answer_stays_interview_while_pending() {
+        let d = GenerateDraft {
+            prompt: "Let's make some images of example-subject running in a race".into(),
+            status: "interviewing".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(classify("make it night", &d), Flow::Interview);
     }
 
     #[test]

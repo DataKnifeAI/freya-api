@@ -4626,6 +4626,8 @@ async fn chat_run(
     // Pin / install / unpin tool turns must stay on the converse path (not generate).
     let heuristic_generate = !req.confirm
         && !crate::draft::looks_like_asset_tool_intent(&req.message)
+        && (!crate::draft::looks_like_open_media_request(&req.message)
+            || crate::draft::wants_generate_anyway(&req.message))
         && (route.modality.is_motion()
             || matches!(
                 media_ask,
@@ -4641,6 +4643,12 @@ async fn chat_run(
                     || media_ask != crate::router::DirectMedia::None))
             || crate::genmeta::wants_reuse(&req.message)
             || crate::draft::wants_generate_anyway(&req.message));
+
+    // Help-me / open requests stay in interview even when the wording also
+    // matches a still or motion ask ("help me make a picture").
+    let keep_interview =
+        flow == crate::draft::Flow::Interview && !crate::draft::wants_generate_anyway(&req.message);
+    let heuristic_generate = heuristic_generate && !keep_interview;
 
     if heuristic_generate {
         flow = if draft.has_prior_generate() && crate::draft::looks_like_delta(&req.message) {
@@ -4663,6 +4671,8 @@ async fn chat_run(
                 .collect::<Vec<_>>(),
         )
     } else if !req.confirm
+        && !keep_interview
+        && !crate::draft::looks_like_open_media_request(&req.message)
         && (route.modality.is_motion()
             || matches!(
                 media_ask,
@@ -4866,7 +4876,14 @@ async fn chat_run(
         if let Some(f) = parsed.flow {
             // Heuristic interview/guidance wins over a noisy model that emits generate.
             // Heuristic generate / ready scene must not be vetoed by model `interview`.
-            if flow == crate::draft::Flow::Interview
+            if keep_interview
+                && matches!(
+                    f,
+                    crate::draft::Flow::Generate | crate::draft::Flow::Iterate
+                )
+            {
+                // keep interview; open or pending drafts do not follow a model generate
+            } else if flow == crate::draft::Flow::Interview
                 && f == crate::draft::Flow::Generate
                 && !crate::draft::wants_generate_anyway(&req.message)
                 && !crate::draft::ready_syntax(&req.message)
