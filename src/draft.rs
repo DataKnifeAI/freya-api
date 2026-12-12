@@ -1264,8 +1264,12 @@ pub fn apply_message_with_prior(
             {
                 let incoming = strip_prompt_label(msg);
                 let interviewing = draft.status == "interviewing" || draft.status == "ready";
-                let explicit_new_render =
-                    interviewing && media_ask_is_render(ask) && !looks_like_open_media_request(msg);
+                // "generate it" is a picture ask with no new subject. Keep the scene.
+                let scene_confirm = router::whole_message_render_confirm(msg);
+                let explicit_new_render = interviewing
+                    && media_ask_is_render(ask)
+                    && !looks_like_open_media_request(msg)
+                    && !scene_confirm;
                 if out.prompt.trim().is_empty() {
                     out.prompt = incoming;
                 } else if explicit_new_render {
@@ -1273,7 +1277,9 @@ pub fn apply_message_with_prior(
                     out.prompt = incoming;
                 } else if interviewing {
                     // Preserve interview / draftPatch assembly; merge short answers.
-                    if !prompt_already_contains(&out.prompt, &incoming)
+                    // A confirmation such as "generate it" is not part of the scene.
+                    if !scene_confirm
+                        && !prompt_already_contains(&out.prompt, &incoming)
                         && incoming.split_whitespace().count() <= 24
                         && !out.prompt.eq_ignore_ascii_case(&incoming)
                     {
@@ -2466,6 +2472,31 @@ mod tests {
         assert!(!rendered_prompt.contains("example-subject"));
         assert!(rendered.interview.pending.is_empty());
         assert_eq!(rendered.status, "ready");
+    }
+
+    #[test]
+    fn whole_message_render_confirm_keeps_the_interview_scene() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "a blue dragon standing in a forest".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for msg in ["generate it", "draw it", "render it", "Generate it!"] {
+            assert_eq!(classify(msg, &d), Flow::Generate, "{msg}");
+            let next = apply_message(&d, msg, Flow::Generate);
+            assert_eq!(next.prompt, d.prompt, "{msg}");
+            assert_eq!(next.status, "ready", "{msg}");
+            assert!(next.interview.pending.is_empty(), "{msg}");
+            assert_eq!(prompt_for_generate(&next, msg), d.prompt, "{msg}");
+        }
+        let replaced = apply_message(&d, "draw a cat at night", Flow::Generate);
+        let replaced_prompt = replaced.prompt.to_ascii_lowercase();
+        assert!(replaced_prompt.contains("cat"));
+        assert!(!replaced_prompt.contains("dragon"));
     }
 
     #[test]
