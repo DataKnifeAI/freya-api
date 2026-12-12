@@ -1468,7 +1468,12 @@ fn drift_hold_blocks_action(action: &PlannedAction) -> bool {
         | "pin_lora"
         | "unpin_lora"
         | "apply_gallery_artifact"
-        | "apply_community_generation" => true,
+        | "apply_community_generation"
+        | "set_base_model"
+        | "get_generation_meta"
+        | "recommend_generation_meta"
+        | "gallery_delete"
+        | "delete_installed" => true,
         "set_generation_meta" => args_carry_lora_weights(&action.args),
         _ => false,
     }
@@ -5270,6 +5275,7 @@ async fn chat_run(
         declined_for: declined_owned.as_deref(),
         series_open,
         answered_topic: explicit_topic.as_deref(),
+        pending_topic: inbound_draft.interview.pending.first().map(String::as_str),
     });
     let mut fork_suggestion: Option<crate::drift::ForkSuggestion> = None;
     let hold_for_drift = !req.confirm
@@ -5303,6 +5309,9 @@ async fn chat_run(
     // First prompt looks up the subject (installed first, then each Civitai type).
     // The fan-out replaces any single search the planner already chose so types are not dropped.
     let ran_initial_lookup = initial_turn && !hold_for_drift;
+    let lookup_searched = ran_initial_lookup
+        && subject_query(&req.message).chars().count() >= 2
+        && state.civitai.read().await.configured();
     let lookup_results = if ran_initial_lookup {
         planned.retain(|a| a.action_type != "search_civitai");
         phase.emit("Searching");
@@ -5485,7 +5494,7 @@ async fn chat_run(
         String::new()
     };
     let reply = if should_note_subject_lookup(
-        ran_initial_lookup,
+        lookup_searched,
         auto_pinned_name.is_some(),
         proposed_pin_name.is_some(),
     ) {
@@ -9268,6 +9277,14 @@ mod route_footer_tests {
                 "set_generation_meta",
                 json!({"lora_weights": [{"path": "loras/example.safetensors"}]}),
             ),
+            ("set_base_model", json!({"model": "example.safetensors"})),
+            ("get_generation_meta", json!({})),
+            ("recommend_generation_meta", json!({})),
+            ("gallery_delete", json!({"id": "example-artifact"})),
+            (
+                "delete_installed",
+                json!({"path": "loras/example.safetensors"}),
+            ),
         ];
         for (action_type, args) in blocked {
             assert!(
@@ -9281,7 +9298,7 @@ mod route_footer_tests {
         let allowed = [
             ("list_loras", json!({})),
             ("search_civitai", json!({"query": "fox"})),
-            ("get_generation_meta", json!({})),
+            ("get_base_model", json!({})),
             ("set_generation_meta", json!({"steps": 30})),
             (
                 "set_generation_meta",
