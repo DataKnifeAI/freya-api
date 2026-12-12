@@ -80,7 +80,7 @@ pub enum DriftVerdict {
 pub fn default_drift_classifier(input: &DriftTieInput<'_>) -> DriftTieOutput {
     let lower = input.user_turn.to_ascii_lowercase();
     let new_noun = replacement_noun(input.user_turn)
-        .or_else(|| head_noun(input.user_turn))
+        .or_else(|| subject_phrase(input.user_turn))
         .unwrap_or_default();
     let old = current_subject_label(input.draft_subject, "", "");
     if looks_like_pronoun_or_ordinal(input.user_turn) && !new_noun.is_empty() {
@@ -533,19 +533,17 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
 fn typed_interview_answer(message: &str) -> bool {
     // "Render a teapot" is an explicit render, same as draw/generate/paint.
     // "Outdoor daylight" is not, so it can still answer a pending setting.
+    let lower = message.to_ascii_lowercase();
     if wants_new_chat(message)
         || crate::router::direct_media_ask(message) != crate::router::DirectMedia::None
+        || lower.contains("draw ")
+        || lower.contains("generate ")
+        || lower.contains("paint ")
+        || lower.contains("render ")
     {
         return false;
     }
     message.split_whitespace().count() <= 8
-}
-
-fn is_action_word(word: &str) -> bool {
-    matches!(
-        word,
-        "running" | "walking" | "sleeping" | "sitting" | "standing" | "flying" | "jumping"
-    )
 }
 
 fn is_weather_value(word: &str) -> bool {
@@ -875,10 +873,20 @@ fn pin_matches_current_subject(pin: &str, label: &str) -> bool {
     if pin_matches_subject(pin, label) {
         return true;
     }
-    match head_noun(label) {
-        Some(key) if key.as_str() != label.trim() => pin_matches_subject(pin, &key),
-        _ => false,
+    let Some(key) = head_noun(label) else {
+        return false;
+    };
+    if key.as_str() == label.trim() || !pin_matches_subject(pin, &key) {
+        return false;
     }
+    let label_tokens = pin_parts(label);
+    pin_parts(pin).iter().all(|token| {
+        label_tokens.iter().any(|known| known == token)
+            || matches!(
+                token.as_str(),
+                "pin" | "style" | "lora" | "character" | "the"
+            )
+    })
 }
 
 fn pin_parts(raw: &str) -> Vec<String> {
@@ -1293,6 +1301,11 @@ mod tests {
         assert!(pin_matches_subject("cat-pin", "cat"));
         assert!(pin_matches_subject("fox-pin", "fox cub"));
         assert!(!pin_matches_subject("Snow Fox Style", "snow leopard"));
+        assert!(!pin_matches_current_subject(
+            "Mountain Gorilla Style",
+            "mountain cabin"
+        ));
+        assert!(pin_matches_current_subject("fox-pin", "fox cub"));
         assert!(!pin_matches_subject("cathedral-pin", "cat"));
     }
 
