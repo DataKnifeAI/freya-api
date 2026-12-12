@@ -6,8 +6,79 @@
 //! Illustrious, Pony, and SDXL share Euler a / cfg 7 / 28 steps / clip skip 2;
 //! SD 1.5 uses Euler a / cfg 7 / 20 steps / clip skip 1.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+fn empty_or_missing_as_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<T>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        Some(Value::Number(num)) => {
+            if let Some(v) = num.as_i64() {
+                return v
+                    .to_string()
+                    .parse::<T>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom);
+            }
+            if let Some(v) = num.as_u64() {
+                return v
+                    .to_string()
+                    .parse::<T>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom);
+            }
+            if let Some(v) = num.as_f64() {
+                return v
+                    .to_string()
+                    .parse::<T>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom);
+            }
+            Err(serde::de::Error::custom("invalid number"))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "expected number, empty string, or null",
+        )),
+    }
+}
+
+fn deserialize_opt_f64_empty_none<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    empty_or_missing_as_none(deserializer)
+}
+
+fn deserialize_opt_u32_empty_none<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    empty_or_missing_as_none(deserializer)
+}
+
+fn deserialize_opt_i64_empty_none<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    empty_or_missing_as_none(deserializer)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -66,20 +137,40 @@ pub struct RecommendedGen {
 pub struct GenerationSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampler: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_f64_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cfg: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_u32_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub steps: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_u32_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub clip_skip: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
     /// Absent means the next generate picks a new seed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_u32_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub quantity: Option<u32>,
     /// `civitai` | `family` | `user` | `agent` | `last`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,7 +182,11 @@ pub struct GenerationSettings {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommend_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_i64_empty_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampler_applied: Option<String>,
@@ -1375,5 +1470,50 @@ mod tests {
         assert!(s.seed.is_none());
         assert_eq!(s.negative_prompt.as_deref(), Some("watermark"));
         assert_eq!(s.source.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn generation_settings_empty_numeric_strings_are_none() {
+        let g: GenerationSettings = serde_json::from_value(json!({
+            "cfg": "",
+            "steps": "  ",
+            "clipSkip": "",
+            "seed": "",
+            "quantity": "",
+            "lastSeed": ""
+        }))
+        .expect("empty numeric strings deserialize");
+        assert_eq!(g.cfg, None);
+        assert_eq!(g.steps, None);
+        assert_eq!(g.clip_skip, None);
+        assert_eq!(g.seed, None);
+        assert_eq!(g.quantity, None);
+        assert_eq!(g.last_seed, None);
+    }
+
+    #[test]
+    fn generation_settings_numeric_values_still_parse() {
+        let g: GenerationSettings = serde_json::from_value(json!({
+            "cfg": 5.5,
+            "steps": 20,
+            "clipSkip": 2,
+            "seed": 42,
+            "quantity": 1,
+            "lastSeed": 7
+        }))
+        .expect("numeric settings deserialize");
+        assert_eq!(g.cfg, Some(5.5));
+        assert_eq!(g.steps, Some(20));
+        assert_eq!(g.clip_skip, Some(2));
+        assert_eq!(g.seed, Some(42));
+        assert_eq!(g.quantity, Some(1));
+        assert_eq!(g.last_seed, Some(7));
+    }
+
+    #[test]
+    fn generation_settings_invalid_seed_string_rejected() {
+        let err = serde_json::from_value::<GenerationSettings>(json!({ "seed": "example-text" }))
+            .expect_err("non-numeric seed must fail");
+        assert!(err.to_string().contains("invalid") || err.to_string().contains("example-text"));
     }
 }
