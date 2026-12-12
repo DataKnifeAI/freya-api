@@ -5240,7 +5240,7 @@ async fn chat_run(
         planned.retain(|a| {
             !matches!(
                 a.action_type.as_str(),
-                "generate_image" | "generate_video" | "run_session"
+                "generate_image" | "generate_video" | "run_session" | "pin_lora" | "unpin_lora"
             )
         });
         draft = inbound_draft.clone();
@@ -5254,9 +5254,9 @@ async fn chat_run(
                 new_subject,
                 current_subject,
             } => {
-                reply = format!(
-                    "A pinned resource still matches {current_subject}, and this turn looks like {new_subject}. Keep the pin, switch subject, or unpin before generating?"
-                );
+                let s = crate::drift::pin_conflict_suggestion(new_subject, current_subject);
+                reply = s.text.clone();
+                fork_suggestion = Some(s);
                 flow = crate::draft::Flow::Interview;
             }
             crate::drift::DriftVerdict::Stay => {}
@@ -5542,6 +5542,8 @@ async fn chat_run(
                 }
             });
         draft = crate::draft::mark_generated(&draft, &prompt_used, first_artifact_id);
+    } else if hold_for_drift {
+        // Keep the previous draft until the user answers the fork suggestion.
     } else if draft.status == "ready" || draft.is_ready_status() {
         draft.status = "ready".into();
     } else if flow == crate::draft::Flow::Interview {
@@ -5562,16 +5564,17 @@ async fn chat_run(
         )
     });
     // Interview answer chips for Workspace. Clear when generating / confirming / ready.
-    let questions = if req.confirm || (pending_confirmation && has_generate_action) {
-        Vec::new()
-    } else {
-        crate::draft::resolve_interview_questions(
-            converse_questions.as_ref(),
-            &draft,
-            flow,
-            has_generate_action || !artifacts.is_empty(),
-        )
-    };
+    let questions =
+        if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
+            Vec::new()
+        } else {
+            crate::draft::resolve_interview_questions(
+                converse_questions.as_ref(),
+                &draft,
+                flow,
+                has_generate_action || !artifacts.is_empty(),
+            )
+        };
 
     Ok(json!({
         "reply": reply,

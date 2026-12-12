@@ -198,7 +198,9 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         // Classifier cannot emit a generate prompt. Ties that settle on
         // reference or stay keep the current chat.
         if tie.intent == "iterate" || tie.intent == "stay" || tie.settling_slot == "reference" {
-            should_fork = false;
+            if !explicit_fork {
+                should_fork = false;
+            }
         } else if tie.intent == "new-subject"
             && (input.turn_count > FORK_TURN_THRESHOLD || input.series_open)
         {
@@ -213,6 +215,14 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
 
     let new_subject = new_noun.unwrap_or_else(|| short_label(message));
     DriftVerdict::SuggestFork(build_suggestion(&new_subject, &current, false))
+}
+
+pub fn pin_conflict_suggestion(new_subject: &str, current: &str) -> ForkSuggestion {
+    let mut suggestion = build_suggestion(new_subject, current, true);
+    suggestion.text = format!(
+        "A pinned resource still matches {current}, and this turn looks like {new_subject}. Keep the pin, switch subject, or unpin before generating?"
+    );
+    suggestion
 }
 
 pub fn suggestion_json(suggestion: &ForkSuggestion) -> Value {
@@ -289,10 +299,12 @@ pub fn user_turn_count(messages: &[(String, String)], current: &str) -> usize {
         .iter()
         .filter(|(role, _)| role.eq_ignore_ascii_case("user"))
         .count();
-    let current_already = messages.iter().any(|(role, content)| {
-        role.eq_ignore_ascii_case("user") && content.trim() == current.trim()
-    });
-    if !current_already {
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|(role, _)| role.eq_ignore_ascii_case("user"))
+        .map(|(_, content)| content.trim());
+    if last_user != Some(current.trim()) {
         n += 1;
     }
     n
@@ -620,6 +632,7 @@ const SLOT_WORDS: &[&str] = &[
     "setting",
     "background",
     "warmer",
+    "cooler",
     "darker",
     "brighter",
     "closeup",
@@ -846,6 +859,78 @@ mod tests {
             force_stay,
         );
         assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn same_subject_destination_change_stays() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let v = evaluate(&input(
+            "example-red-fox video",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        ));
+        assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn cooler_light_is_not_drift() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "make the light cooler",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+    }
+
+    #[test]
+    fn explicit_new_chat_with_reference_still_forks() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "new chat for this example-blue-teapot",
+            &recent,
+            3,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeated_turn_still_counts_toward_fork_threshold() {
+        let current = "example-blue-teapot, studio light";
+        let mut messages: Vec<(String, String)> = (0..12)
+            .map(|i| ("user".into(), format!("example-red-fox closer crop {i}")))
+            .collect();
+        messages.push(("user".into(), current.into()));
+        // History already has an earlier copy; the current turn is not the last user message.
+        let mut history = messages.clone();
+        history.insert(1, ("user".into(), current.into()));
+        assert_eq!(user_turn_count(&history, current), 14);
+        assert_eq!(user_turn_count(&messages, current), 13);
     }
 
     #[test]
