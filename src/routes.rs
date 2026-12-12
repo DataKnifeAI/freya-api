@@ -1458,6 +1458,43 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
     }
 }
 
+/// Actions a fork hold must not run. Read-only discovery stays.
+/// `set_generation_meta` is blocked only when it carries LoRA weights.
+fn drift_hold_blocks_action(action: &PlannedAction) -> bool {
+    match action.action_type.as_str() {
+        "generate_image"
+        | "generate_video"
+        | "run_session"
+        | "pin_lora"
+        | "unpin_lora"
+        | "apply_gallery_artifact"
+        | "apply_community_generation" => true,
+        "set_generation_meta" => args_carry_lora_weights(&action.args),
+        _ => false,
+    }
+}
+
+fn args_carry_lora_weights(args: &Value) -> bool {
+    args.get("loraWeights")
+        .or_else(|| args.get("lora_weights"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|weights| {
+            weights.iter().any(|weight| {
+                let name = weight
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let path = weight
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .trim();
+                !name.is_empty() || !path.is_empty()
+            })
+        })
+}
+
 fn is_side_effect_action(ty: &str) -> bool {
     matches!(
         ty,
@@ -4288,6 +4325,11 @@ fn lookup_hint_redundant(cards: &[Value], pinned: &[LoraIn], active_base: &str) 
         .any(|c| active_base_matches_card(c, active_base))
 }
 
+/// Announce a subject lookup only when that lookup ran, or a pin was pinned or proposed.
+fn should_note_subject_lookup(ran_lookup: bool, auto_pinned: bool, proposed_pin: bool) -> bool {
+    ran_lookup || auto_pinned || proposed_pin
+}
+
 /// Vague first turn: name a couple of matches and explain pin. A clear render only notes the Agent tab.
 /// `auto_pinned` = already pinned this turn. `proposed_pin` = Plan proposed pin (not pinned yet).
 fn note_subject_lookup(
@@ -5227,6 +5269,7 @@ async fn chat_run(
         last_artifact_ids: &last_ids,
         declined_for: declined_owned.as_deref(),
         series_open,
+        answered_topic: explicit_topic.as_deref(),
     });
     let mut fork_suggestion: Option<crate::drift::ForkSuggestion> = None;
     let hold_for_drift = !req.confirm
@@ -5236,12 +5279,7 @@ async fn chat_run(
                 | crate::drift::DriftVerdict::AskPinConflict { .. }
         );
     if hold_for_drift {
-        planned.retain(|a| {
-            !matches!(
-                a.action_type.as_str(),
-                "generate_image" | "generate_video" | "run_session" | "pin_lora" | "unpin_lora"
-            )
-        });
+        planned.retain(|a| !drift_hold_blocks_action(a));
         draft = inbound_draft.clone();
         match &drift_verdict {
             crate::drift::DriftVerdict::SuggestFork(s) => {
@@ -5264,7 +5302,8 @@ async fn chat_run(
 
     // First prompt looks up the subject (installed first, then each Civitai type).
     // The fan-out replaces any single search the planner already chose so types are not dropped.
-    let lookup_results = if initial_turn && !hold_for_drift {
+    let ran_initial_lookup = initial_turn && !hold_for_drift;
+    let lookup_results = if ran_initial_lookup {
         planned.retain(|a| a.action_type != "search_civitai");
         phase.emit("Searching");
         run_initial_subject_lookup(&state, &req.message).await
@@ -5445,7 +5484,11 @@ async fn chat_run(
     } else {
         String::new()
     };
-    let reply = if initial_turn || auto_pinned_name.is_some() || proposed_pin_name.is_some() {
+    let reply = if should_note_subject_lookup(
+        ran_initial_lookup,
+        auto_pinned_name.is_some(),
+        proposed_pin_name.is_some(),
+    ) {
         note_subject_lookup(
             &reply,
             route.modality.as_str(),
@@ -5479,7 +5522,9 @@ async fn chat_run(
     let footer_backend = if local_backend { "local" } else { "cloud" };
 
     // Persist pins into the draft snapshot (session pins win on name).
-    if !req.loras.is_empty() {
+    // A held fork keeps the previous draft: session pins and the local base
+    // apply on the turn that continues the chat.
+    if !hold_for_drift && !req.loras.is_empty() {
         let mut merged = draft.loras.clone();
         for pin in &req.loras {
             let name = pin.name.trim();
@@ -5503,7 +5548,7 @@ async fn chat_run(
         }
         draft.loras = merged;
     }
-    if !base_name.is_empty() && base_name != "none" {
+    if !hold_for_drift && !base_name.is_empty() && base_name != "none" {
         draft.base_model = Some(base_name.clone());
     }
 
@@ -9207,6 +9252,59 @@ mod route_footer_tests {
     fn workspace_conflict_is_409() {
         let resp = ApiError::Conflict("example conflict".into()).into_response();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn drift_hold_blocks_pin_mutations_and_keeps_discovery() {
+        let blocked = [
+            ("generate_image", json!({"prompt": "example"})),
+            ("apply_gallery_artifact", json!({"id": "example-artifact"})),
+            ("apply_community_generation", json!({"id": "example-post"})),
+            (
+                "set_generation_meta",
+                json!({"loraWeights": [{"name": "example-lora", "scale": 0.8}]}),
+            ),
+            (
+                "set_generation_meta",
+                json!({"lora_weights": [{"path": "loras/example.safetensors"}]}),
+            ),
+        ];
+        for (action_type, args) in blocked {
+            assert!(
+                drift_hold_blocks_action(&PlannedAction {
+                    action_type: action_type.into(),
+                    args,
+                }),
+                "{action_type}"
+            );
+        }
+        let allowed = [
+            ("list_loras", json!({})),
+            ("search_civitai", json!({"query": "fox"})),
+            ("get_generation_meta", json!({})),
+            ("set_generation_meta", json!({"steps": 30})),
+            (
+                "set_generation_meta",
+                json!({"steps": 20, "loraWeights": [{"name": "  ", "path": ""}]}),
+            ),
+        ];
+        for (action_type, args) in allowed {
+            assert!(
+                !drift_hold_blocks_action(&PlannedAction {
+                    action_type: action_type.into(),
+                    args,
+                }),
+                "{action_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn subject_lookup_notice_follows_the_lookup_that_ran() {
+        assert!(!should_note_subject_lookup(false, false, false));
+        assert!(should_note_subject_lookup(true, false, false));
+        assert!(should_note_subject_lookup(false, true, false));
+        assert!(should_note_subject_lookup(false, false, true));
     }
 
     #[test]
