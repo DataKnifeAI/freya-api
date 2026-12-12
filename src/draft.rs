@@ -1214,19 +1214,34 @@ pub fn apply_message_with_prior(
                 out.last_artifact_id = None;
                 out.status = "interviewing".into();
                 let _ = complete_pending_size_topic(&mut out, has_size_patch);
-            } else if !out.prompt.eq_ignore_ascii_case(msg)
-                && !prompt_already_contains(&out.prompt, msg)
-                && (msg.split_whitespace().count() >= 2 || looks_like_delta(msg))
+            } else if (msg.split_whitespace().count() >= 2 || looks_like_delta(msg))
                 && msg.split_whitespace().count() <= 24
                 && !tool_or_guidance
                 && !is_ready_confirm(msg)
                 && !genmeta::settings_command_only(msg)
+                && (!prompt_already_contains(&out.prompt, msg)
+                    || !prompt_already_contains(&prior.prompt, msg)
+                    || !out.prompt.eq_ignore_ascii_case(msg))
             {
-                out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
+                // A model patch can copy the answer into the prompt before this pass,
+                // including when the patched prompt is exactly the answer.
+                // Skip the duplicate append, but still complete the topic this turn introduced.
+                // Topic completion follows the prior prompt, so a replay cannot advance the
+                // next sibling even when the patch rephrased the earlier answer.
+                let introduced = !prompt_already_contains(&prior.prompt, msg);
+                if !out.prompt.eq_ignore_ascii_case(msg)
+                    && !prompt_already_contains(&out.prompt, msg)
+                {
+                    out.prompt = format!("{}, {}", out.prompt.trim_end_matches('.'), msg);
+                }
                 // Short freeform answers advance the first open topic — unless the caller
                 // already recorded the answered topic (chip / draftPatch) this turn,
                 // or a typed size answer already completed size/aspect/format.
-                if advance_pending && !size_completed && !out.interview.pending.is_empty() {
+                if introduced
+                    && advance_pending
+                    && !size_completed
+                    && !out.interview.pending.is_empty()
+                {
                     let topic = out.interview.pending[0].clone();
                     mark_topic_answered(&mut out, &topic);
                 } else if out.interview.pending.is_empty() && !out.has_scene() {
@@ -2387,6 +2402,103 @@ mod tests {
         assert!(open_request_awaiting_answers(&next, msg));
         assert!(!next.is_auto_continue_ready());
         assert!(next.prompt.to_ascii_lowercase().contains("cat"));
+    }
+
+    #[test]
+    fn patched_prompt_that_already_holds_the_answer_still_completes_one_topic() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject running in a race".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = merge_patch(
+            &prior,
+            &json!({
+                "prompt": "example-subject running in a race, make it night",
+                "status": "interviewing",
+                "interview": { "pending": ["setting", "mood"], "answered": [] }
+            }),
+        );
+        let next =
+            apply_message_with_prior(&patched, &prior, "make it night", Flow::Interview, true);
+        assert_eq!(
+            next.prompt
+                .to_ascii_lowercase()
+                .matches("make it night")
+                .count(),
+            1
+        );
+        assert!(!next.interview.pending.iter().any(|t| t == "setting"));
+        assert!(next.interview.answered.iter().any(|t| t == "setting"));
+        assert!(next.interview.pending.iter().any(|t| t == "mood"));
+        assert_eq!(next.status, "interviewing");
+
+        let again = apply_message_with_prior(&next, &next, "make it night", Flow::Interview, true);
+        assert!(again.interview.pending.iter().any(|t| t == "mood"));
+        assert!(!again.interview.answered.iter().any(|t| t == "mood"));
+
+        let rephrased_prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject running in a race, make it night".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into()],
+                answered: vec!["setting".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rephrased = merge_patch(
+            &rephrased_prior,
+            &json!({
+                "prompt": "example-subject running in a race, at night",
+                "status": "interviewing",
+                "interview": { "pending": ["mood"], "answered": ["setting"] }
+            }),
+        );
+        let replay = apply_message_with_prior(
+            &rephrased,
+            &rephrased_prior,
+            "make it night",
+            Flow::Interview,
+            true,
+        );
+        assert!(replay.interview.pending.iter().any(|t| t == "mood"));
+        assert!(!replay.interview.answered.iter().any(|t| t == "mood"));
+        assert!(replay.prompt.to_ascii_lowercase().contains("make it night"));
+        assert_eq!(replay.status, "interviewing");
+
+        let short_prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "pixel slime".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let copied = merge_patch(
+            &short_prior,
+            &json!({
+                "prompt": "pixel slime in a forest",
+                "status": "interviewing",
+                "interview": { "pending": ["setting", "mood"], "answered": [] }
+            }),
+        );
+        let completed = apply_message_with_prior(
+            &copied,
+            &short_prior,
+            "pixel slime in a forest",
+            Flow::Interview,
+            true,
+        );
+        assert_eq!(completed.prompt, "pixel slime in a forest");
+        assert!(!completed.interview.pending.iter().any(|t| t == "setting"));
+        assert!(completed.interview.answered.iter().any(|t| t == "setting"));
+        assert!(completed.interview.pending.iter().any(|t| t == "mood"));
     }
 
     #[test]
