@@ -5212,9 +5212,8 @@ async fn chat_run(
         .and_then(|s| s.get("subject"))
         .and_then(|g| g.as_str())
         .unwrap_or("");
-    let series_open = inbound_draft.modality.eq_ignore_ascii_case("series")
-        || !keep_list.is_empty()
-        || req.message.to_ascii_lowercase().contains("panel");
+    let series_open =
+        inbound_draft.modality.eq_ignore_ascii_case("series") || !keep_list.is_empty();
     let drift_verdict = crate::drift::evaluate(&crate::drift::DriftInput {
         message: &req.message,
         draft_prompt: &inbound_draft.prompt,

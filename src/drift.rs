@@ -75,7 +75,9 @@ pub enum DriftVerdict {
 /// Cheap default classifier. No model call. Does not write a generate prompt.
 pub fn default_drift_classifier(input: &DriftTieInput<'_>) -> DriftTieOutput {
     let lower = input.user_turn.to_ascii_lowercase();
-    let new_noun = head_noun(input.user_turn).unwrap_or_default();
+    let new_noun = replacement_noun(input.user_turn)
+        .or_else(|| head_noun(input.user_turn))
+        .unwrap_or_default();
     let old = current_subject_label(input.draft_subject, "", "");
     if looks_like_pronoun_or_ordinal(input.user_turn) && !new_noun.is_empty() {
         return DriftTieOutput {
@@ -115,7 +117,8 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
     if message.is_empty() {
         return DriftVerdict::Stay;
     }
-    if is_chat_or_tool_turn(message) {
+    let explicit_fork = wants_new_chat(message);
+    if is_chat_or_tool_turn(message) && !explicit_fork {
         return DriftVerdict::Stay;
     }
 
@@ -124,17 +127,19 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         return DriftVerdict::Stay;
     }
 
-    let explicit_fork = wants_new_chat(message);
     let new_noun = replacement_noun(message).or_else(|| head_noun(message));
     let noun_is_new = new_noun
         .as_deref()
-        .map(|n| !subject_blob_contains(&current, input, n))
+        .map(|n| !is_non_subject_token(n) && !subject_blob_contains(&current, input, n))
         .unwrap_or(false);
     // Slot deltas stay when they do not introduce a new subject.
     if !explicit_fork && crate::draft::looks_like_delta(message) && !noun_is_new {
         return DriftVerdict::Stay;
     }
     if !explicit_fork && is_slot_only_turn(message) && !noun_is_new {
+        return DriftVerdict::Stay;
+    }
+    if !explicit_fork && is_scene_edit(message) && !correction_replaces_subject(message, &current) {
         return DriftVerdict::Stay;
     }
     let destination_change = destination_changed(message, input.modality);
@@ -643,13 +648,41 @@ fn pin_conflicts(pin_names: &[String], current: &str, new_noun: Option<&str>) ->
         .any(|p| pin_matches_subject(p, current) && !pin_matches_subject(p, new_noun))
 }
 
+fn pin_parts(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn pin_matches_subject(pin: &str, subject: &str) -> bool {
-    let p = normalize_token(pin);
-    let s = normalize_token(subject);
-    if p.is_empty() || s.is_empty() {
+    let pin_tokens = pin_parts(pin);
+    let subject_tokens = pin_parts(subject);
+    if pin_tokens.is_empty() || subject_tokens.is_empty() {
         return false;
     }
-    p.contains(&s) || s.contains(&p)
+    pin_tokens
+        .windows(subject_tokens.len())
+        .any(|window| window == subject_tokens.as_slice())
+}
+
+fn is_non_subject_token(noun: &str) -> bool {
+    noun.chars().all(|c| c.is_ascii_digit()) || ADJECTIVES.contains(&noun)
+}
+
+fn is_scene_edit(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    const KEYS: &[&str] = &[
+        "make the ",
+        "add a ",
+        "add the ",
+        "change the ",
+        "remove the ",
+        "swap the ",
+    ];
+    KEYS.iter().any(|k| m.contains(k))
 }
 
 fn second_new_subject_after_decline(
@@ -888,6 +921,67 @@ mod tests {
             DriftVerdict::SuggestFork(_) => {}
             other => panic!("expected fork, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seed_change_is_not_drift() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "change seed to 12345",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+    }
+
+    #[test]
+    fn scene_edits_are_not_drift() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        for message in ["make the background blue", "add a hat"] {
+            assert_eq!(
+                evaluate(&input(message, &recent, 14, None, &pins, &arts, &keep)),
+                DriftVerdict::Stay,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_new_chat_bypasses_retry_exclusion() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "new chat for example-blue-teapot; try again",
+            &recent,
+            4,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pin_match_requires_a_subject_token() {
+        assert!(pin_matches_subject("cat-pin", "cat"));
+        assert!(!pin_matches_subject("cathedral-pin", "cat"));
     }
 
     #[test]
