@@ -160,9 +160,47 @@ pub fn pin_upsert(prefs: &mut StudioPrefs, card: &Value) -> Result<Value, String
 
 pub fn pin_remove(prefs: &mut StudioPrefs, card: &Value) -> bool {
     let before = prefs.pinned_loras.len();
-    prefs
-        .pinned_loras
-        .retain(|c| card_key(c) != card_key(card) && !same_loose(c, card));
+    let query_path = card
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if query_path.is_some() {
+        let key = card_key(card);
+        prefs.pinned_loras.retain(|c| card_key(c) != key);
+        return before != prefs.pinned_loras.len();
+    }
+    let name = card
+        .get("name")
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !name.is_empty() {
+        let name_hits = prefs
+            .pinned_loras
+            .iter()
+            .filter(|stored| {
+                stored
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|stored_name| stored_name.eq_ignore_ascii_case(name))
+            })
+            .count();
+        // A shared display name is not an identity. Remove it only when one pin uses it.
+        if name_hits == 1 {
+            prefs.pinned_loras.retain(|stored| {
+                !stored
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|stored_name| stored_name.eq_ignore_ascii_case(name))
+            });
+            return before != prefs.pinned_loras.len();
+        }
+    }
+    let key = card_key(card);
+    if !key.is_empty() {
+        prefs.pinned_loras.retain(|c| card_key(c) != key);
+    }
     before != prefs.pinned_loras.len()
 }
 
@@ -440,6 +478,38 @@ mod tests {
         pin_add(&mut prefs, &lora).unwrap();
         assert!(pin_add(&mut prefs, &ckpt).is_err());
         assert_eq!(prefs.pinned_loras.len(), 1);
+    }
+
+    #[test]
+    fn pin_remove_keeps_the_other_version_with_the_same_name() {
+        let mut prefs = StudioPrefs {
+            pinned_loras: vec![
+                json!({"name": "Cat", "path": "loras/cat-a.safetensors", "modelType": "LORA"}),
+                json!({"name": "Cat", "path": "loras/cat-b.safetensors", "modelType": "LORA"}),
+            ],
+            ..Default::default()
+        };
+        assert!(pin_remove(
+            &mut prefs,
+            &json!({"name": "Cat", "path": "loras/cat-a.safetensors"})
+        ));
+        assert_eq!(prefs.pinned_loras.len(), 1);
+        assert_eq!(prefs.pinned_loras[0]["path"], "loras/cat-b.safetensors");
+        let mut named = StudioPrefs {
+            pinned_loras: vec![
+                json!({"name": "Cat", "path": "loras/cat-a.safetensors"}),
+                json!({"name": "Cat", "path": "loras/cat-b.safetensors"}),
+            ],
+            ..Default::default()
+        };
+        assert!(!pin_remove(&mut named, &json!({"name": "Cat"})));
+        assert_eq!(named.pinned_loras.len(), 2);
+        let mut solo = StudioPrefs {
+            pinned_loras: vec![json!({"name": "Solo", "path": "loras/solo.safetensors"})],
+            ..Default::default()
+        };
+        assert!(pin_remove(&mut solo, &json!({"name": "Solo"})));
+        assert!(solo.pinned_loras.is_empty());
     }
 
     #[test]

@@ -1038,7 +1038,15 @@ fn select_alternative(scene: &str, keep: &str, drop: &str) -> String {
     let lower = scene.to_ascii_lowercase();
     let keep_l = keep.to_ascii_lowercase();
     let drop_l = drop.to_ascii_lowercase();
-    for joiner in [", no, a ", ", no, an ", ", no ", " no, a ", " no, "] {
+    for joiner in [
+        ", no, the ",
+        ", no, a ",
+        ", no, an ",
+        ", no ",
+        " no, the ",
+        " no, a ",
+        " no, ",
+    ] {
         let forward = format!("{drop_l}{joiner}{keep_l}");
         let reverse = format!("{keep_l}{joiner}{drop_l}");
         if let Some(idx) = lower.find(&forward) {
@@ -2685,9 +2693,14 @@ async fn execute_chat_action(
                 Some(flag) => flag,
                 None => crate::genmeta::patch_from_value(&clean_args).any(),
             };
+            let counted_series = args.get("seriesCount").and_then(|v| v.as_u64()).is_some();
             let mut series_args = args.clone();
             if let Some(obj) = series_args.as_object_mut() {
-                obj.insert("quantity".into(), json!(1));
+                // A counted series already lists one prompt per image. An ordinary
+                // session keeps the requested per-prompt quantity.
+                if counted_series {
+                    obj.insert("quantity".into(), json!(1));
+                }
                 obj.insert("persistMeta".into(), json!(false));
                 obj.insert("reuse".into(), json!(false));
                 obj.insert("reuseMeta".into(), json!(false));
@@ -2701,16 +2714,13 @@ async fn execute_chat_action(
                         .and_then(|g| g.as_str())
                         .unwrap_or(""),
                 );
+            let mut reuse_unavailable = false;
             if reuse_series {
-                let last = match state.gallery.latest_generation().await {
+                let last = match latest_visible_generation(state).await {
                     Ok(last) => last,
-                    Err(error) => {
-                        return json!({
-                            "type": ty,
-                            "status": "error",
-                            "args": action.args,
-                            "error": format!("reuse lookup failed: {error}")
-                        });
+                    Err(_) => {
+                        reuse_unavailable = true;
+                        None
                     }
                 };
                 if let Some(last) = last {
@@ -2796,20 +2806,26 @@ async fn execute_chat_action(
                 .filter_map(|r| r.get("error").and_then(|e| e.as_str()))
                 .collect::<Vec<_>>();
             if !results.is_empty() && failed.len() == results.len() {
-                json!({
-                    "type": ty,
-                    "status": "error",
-                    "args": action.args,
-                    "error": failed.first().copied().unwrap_or("series generation failed"),
-                    "result": { "goal": goal, "batchPrompts": prompts, "results": results }
-                })
+                with_reuse_note(
+                    json!({
+                        "type": ty,
+                        "status": "error",
+                        "args": action.args,
+                        "error": failed.first().copied().unwrap_or("series generation failed"),
+                        "result": { "goal": goal, "batchPrompts": prompts, "results": results }
+                    }),
+                    reuse_unavailable,
+                )
             } else {
-                json!({
-                    "type": ty,
-                    "status": "executed",
-                    "args": action.args,
-                    "result": { "goal": goal, "batchPrompts": prompts, "results": results }
-                })
+                with_reuse_note(
+                    json!({
+                        "type": ty,
+                        "status": "executed",
+                        "args": action.args,
+                        "result": { "goal": goal, "batchPrompts": prompts, "results": results }
+                    }),
+                    reuse_unavailable,
+                )
             }
         }
         "install_asset" => {
@@ -5476,8 +5492,10 @@ async fn chat_run(
         if names_new_subject && !req.message.trim().is_empty() {
             draft.prompt = req.message.trim().to_string();
         }
+        // An explicit Custom answer resolves the open pin question even when
+        // it names a subject that was not one of the chips. A later message
+        // that was not submitted as that answer still compares subjects.
         let custom = answered_topic_now == "pin-conflict"
-            && !names_new_subject
             && !lower.contains("instead")
             && !crate::router::message_is_chat_not_media(&req.message)
             && !crate::draft::wants_generate_anyway(&req.message);
@@ -6033,6 +6051,7 @@ async fn chat_run(
         }
     }
     if let Some(conflict) = open_conflict.as_ref() {
+        remember_series_hold(&mut draft, &req.message, &planned);
         planned.retain(|a| {
             !matches!(
                 a.action_type.as_str(),
@@ -6122,11 +6141,7 @@ async fn chat_run(
     if crate::draft::icon_ask_with_subject(&req.message)
         || crate::draft::locked_logo_ask(&req.message)
     {
-        let lower = req.message.to_ascii_lowercase();
-        let wide = lower.contains("16:9")
-            || lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == "wide");
+        let (wide, square) = aspect_cues(&req.message);
         let size = if wide { "1344x768" } else { "1024x1024" };
         let mut used = String::new();
         for action in &mut planned {
@@ -6140,10 +6155,7 @@ async fn chat_run(
                         obj.insert("size".into(), json!(explicit));
                     } else if wide {
                         obj.insert("size".into(), json!(size));
-                    } else if lower
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|w| w == "square")
-                    {
+                    } else if square {
                         obj.insert("size".into(), json!("1024x1024"));
                     } else {
                         obj.entry("size").or_insert(json!(size));
@@ -6291,13 +6303,16 @@ async fn chat_run(
                         .is_some_and(|path| !pin_path.is_empty() && path == pin_path)
             });
             if !matched {
-                planned.insert(
-                    0,
-                    PlannedAction {
-                        action_type: "unpin_lora".into(),
-                        args: json!({ "name": pin.name, "path": pin.path }),
-                    },
-                );
+                let args = unpin_conflict_args(pin, &req.loras);
+                if let Some(args) = args {
+                    planned.insert(
+                        0,
+                        PlannedAction {
+                            action_type: "unpin_lora".into(),
+                            args,
+                        },
+                    );
+                }
             }
         }
     }
@@ -8358,6 +8373,97 @@ async fn mp4_to_gif(mp4: &[u8]) -> Result<Vec<u8>, String> {
     .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     result
+}
+
+fn remember_series_hold(
+    draft: &mut crate::draft::GenerateDraft,
+    message: &str,
+    planned: &[PlannedAction],
+) {
+    let from_message = crate::draft::counted_variation(message).filter(|n| *n > 1);
+    let from_plan = planned.iter().find_map(|action| {
+        if action.action_type != "run_session" {
+            return None;
+        }
+        action
+            .args
+            .get("seriesCount")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 1)
+    });
+    let Some(n) = from_message.or(from_plan) else {
+        return;
+    };
+    if !matches!(draft.modality.as_str(), "video" | "gif") {
+        draft.modality = "series".into();
+    }
+    draft.meta.series_count = Some(crate::genmeta::clamp_quantity(n));
+}
+
+fn aspect_cues(message: &str) -> (bool, bool) {
+    let text = crate::draft::without_quoted_spans(&message.to_ascii_lowercase());
+    let word = |needle: &str| {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == needle)
+    };
+    let wide = text.contains("16:9") || word("wide");
+    let square = word("square");
+    (wide, square)
+}
+
+/// Path identifies one installed file. A name is used only when it matches a single pin.
+fn unpin_conflict_args(pin: &LoraIn, loras: &[LoraIn]) -> Option<Value> {
+    if let Some(path) = pin.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        return Some(json!({ "path": path }));
+    }
+    let name_hits = loras
+        .iter()
+        .filter(|lora| lora.name.eq_ignore_ascii_case(&pin.name))
+        .count();
+    if name_hits == 1 && !pin.name.trim().is_empty() {
+        Some(json!({ "name": pin.name }))
+    } else {
+        None
+    }
+}
+
+fn with_reuse_note(mut body: Value, reuse_unavailable: bool) -> Value {
+    if reuse_unavailable {
+        if let Some(result) = body.get_mut("result").and_then(|v| v.as_object_mut()) {
+            result.insert("reuseUnavailable".into(), json!(true));
+        }
+    }
+    body
+}
+
+async fn latest_visible_generation(
+    state: &AppState,
+) -> anyhow::Result<Option<crate::gallery::ArtifactMeta>> {
+    let items = state.gallery.list().await?;
+    let user = crate::users::CURRENT_USER
+        .try_with(|user| user.clone())
+        .ok();
+    Ok(reusable_for_caller(items, user.as_ref()))
+}
+
+fn reusable_for_caller(
+    items: Vec<crate::gallery::ArtifactMeta>,
+    user: Option<&crate::users::AuthUser>,
+) -> Option<crate::gallery::ArtifactMeta> {
+    let visible = items
+        .into_iter()
+        .filter(|meta| match user {
+            Some(user) => gallery_visible_to(meta, user),
+            None => meta
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty(),
+        })
+        .collect();
+    crate::gallery::Gallery::prefer_reusable(visible)
 }
 
 fn gallery_visible_to(meta: &ArtifactMeta, user: &crate::users::AuthUser) -> bool {
@@ -10422,6 +10528,123 @@ mod route_footer_tests {
                 }),
                 "{action_type}"
             );
+        }
+    }
+
+    #[test]
+    fn subject_choice_drops_the_whole_correction() {
+        assert_eq!(
+            select_alternative("Draw a cat, no, the dog", "dog", "cat"),
+            "Draw a dog"
+        );
+        assert_eq!(
+            select_alternative("Draw a cat or the dog", "cat", "dog"),
+            "Draw a cat"
+        );
+    }
+
+    #[test]
+    fn quoted_logo_text_is_not_an_aspect_cue() {
+        let (wide, square) = aspect_cues("Draw a flat vector logo that says \"WIDE\", square");
+        assert!(!wide);
+        assert!(square);
+        let (wide, square) = aspect_cues("Draw a flat vector logo that says \"SQUARE\", wide");
+        assert!(wide);
+        assert!(!square);
+    }
+
+    #[test]
+    fn unpin_conflict_uses_path_before_a_shared_name() {
+        let cat_a = LoraIn {
+            name: "Cat".into(),
+            scale: 1.0,
+            path: Some("loras/cat-a.safetensors".into()),
+            base_model: None,
+            version_id: None,
+            model_id: None,
+            trigger_word: None,
+            subject: Some("cat".into()),
+            kind: Some("character".into()),
+        };
+        let cat_b = LoraIn {
+            name: "Cat".into(),
+            path: Some("loras/cat-b.safetensors".into()),
+            ..cat_a.clone()
+        };
+        let args = unpin_conflict_args(&cat_a, &[cat_a.clone(), cat_b]).expect("path");
+        assert_eq!(args["path"], "loras/cat-a.safetensors");
+        assert!(args.get("name").is_none());
+        let only = LoraIn {
+            name: "Solo".into(),
+            path: None,
+            ..cat_a
+        };
+        let args = unpin_conflict_args(&only, std::slice::from_ref(&only)).expect("name");
+        assert_eq!(args["name"], "Solo");
+        let shared = LoraIn {
+            name: "Cat".into(),
+            path: None,
+            ..only
+        };
+        let other = shared.clone();
+        assert!(unpin_conflict_args(&shared, &[shared.clone(), other]).is_none());
+    }
+
+    #[test]
+    fn series_reuse_skips_another_users_sidecar() {
+        let caller = crate::users::AuthUser {
+            username: "ada".into(),
+            role: crate::users::ROLE_USER.into(),
+            display_name: "Ada".into(),
+            kind: crate::users::AuthKind::Session,
+        };
+        let newer = sample_meta("newer", Some("bea"), Some(9), "secret prompt");
+        let older = sample_meta("older", Some("ada"), Some(4), "ada prompt");
+        let picked = reusable_for_caller(vec![newer, older], Some(&caller)).expect("visible");
+        assert_eq!(picked.id, "older");
+        assert_eq!(picked.prompt, "ada prompt");
+        let admin = crate::users::AuthUser {
+            username: "ada".into(),
+            role: crate::users::ROLE_ADMIN.into(),
+            display_name: "Ada".into(),
+            kind: crate::users::AuthKind::Session,
+        };
+        let newer = sample_meta("newer", Some("bea"), Some(9), "secret prompt");
+        let older = sample_meta("older", Some("ada"), Some(4), "ada prompt");
+        let picked = reusable_for_caller(vec![newer, older], Some(&admin)).expect("admin");
+        assert_eq!(picked.id, "newer");
+    }
+
+    fn sample_meta(id: &str, owner: Option<&str>, seed: Option<i64>, prompt: &str) -> ArtifactMeta {
+        ArtifactMeta {
+            id: id.into(),
+            prompt: prompt.into(),
+            worker_prompt: None,
+            enhanced_prompt: None,
+            backend: "local".into(),
+            model: "example".into(),
+            style_ref: None,
+            loras: Vec::new(),
+            lora_pins: Vec::new(),
+            checkpoint: None,
+            enhance_on: None,
+            created_at: id.into(),
+            mime: "image/png".into(),
+            filename: format!("{id}.png"),
+            negative_prompt: Some("neg".into()),
+            sampler: None,
+            sampler_applied: None,
+            sampler_note: None,
+            cfg: None,
+            steps: None,
+            clip_skip: None,
+            clip_skip_applied: None,
+            seed,
+            size: None,
+            base_model: None,
+            quantity: None,
+            gen_source: None,
+            owner: owner.map(str::to_string),
         }
     }
 

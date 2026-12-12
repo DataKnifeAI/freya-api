@@ -55,6 +55,9 @@ pub struct DraftMeta {
     pub size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity: Option<u32>,
+    /// Images in a held counted series. Distinct from per-prompt `quantity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1058,6 +1061,9 @@ pub fn merge_patch(base: &GenerateDraft, patch: &Value) -> GenerateDraft {
         if let Some(n) = meta.get("quantity").and_then(|v| v.as_u64()) {
             out.meta.quantity = Some(n as u32);
         }
+        if let Some(n) = meta.get("seriesCount").and_then(|v| v.as_u64()) {
+            out.meta.series_count = Some(n as u32);
+        }
     }
     if let Some(arr) = patch.get("loras").and_then(|v| v.as_array()) {
         let mut loras = Vec::new();
@@ -1792,11 +1798,14 @@ pub fn pin_subject_conflict(
     pins: &[PinHint],
 ) -> Option<PinConflict> {
     let from_message = user_subject_token(message).or_else(|| {
-        let draft_subject = user_subject_token(draft_prompt);
-        if draft_subject.is_some()
-            && user_subject_token(message).is_none()
-            && !message.to_ascii_lowercase().contains("draw ")
-        {
+        let draft_subject =
+            user_subject_token(draft_prompt).or_else(|| declared_user_subject(draft_prompt, pins));
+        // A setting answer such as "Outdoor daylight" is not a new subject.
+        // "draw a dog" / "make a dog" still overrides the draft subject.
+        let lower = message.to_ascii_lowercase();
+        let names_subject =
+            lower.contains("draw ") || lower.contains("make a ") || lower.contains("make an ");
+        if draft_subject.is_some() && !names_subject {
             None
         } else {
             declared_user_subject(message, pins)
@@ -1957,7 +1966,8 @@ fn variation_token_index(lower: &str) -> Option<usize> {
             word,
             "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight"
         ) || word.chars().all(|c| c.is_ascii_digit()) && !word.is_empty();
-        if counted {
+        // A quoted "3 variations" must not hide a later unquoted count.
+        if counted && !quoted_at(lower, idx) {
             return Some(idx);
         }
         search = idx + "variation".len();
@@ -1986,9 +1996,6 @@ pub fn counted_variation_number(message: &str) -> Option<u32> {
 pub fn counted_variation(message: &str) -> Option<u32> {
     let lower = message.to_ascii_lowercase();
     let idx = variation_token_index(&lower)?;
-    if quoted_at(&lower, idx) {
-        return None;
-    }
     let before = lower[..idx].trim();
     let word = before.split_whitespace().last()?;
     let n = match word {
@@ -2116,9 +2123,24 @@ fn distinct_user_subjects(text: &str) -> Vec<String> {
     out
 }
 
+fn subject_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || is_combining_mark(c)
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 fn plain_side(text: &str) -> Option<String> {
     let words: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .split(|c: char| !subject_name_char(c))
         .filter(|w| !w.is_empty())
         .filter(|w| {
             !matches!(
@@ -2141,14 +2163,33 @@ fn plain_side(text: &str) -> Option<String> {
     Some(words.join(" "))
 }
 
+/// `"` is always a quote. An apostrophe inside a word (`cat's`, `café's`) is text.
+fn is_quote_mark(text: &str, index: usize, ch: char) -> bool {
+    match ch {
+        '"' => true,
+        '\'' => {
+            let before = text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphabetic());
+            let after = text[index + ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic());
+            !(before && after)
+        }
+        _ => false,
+    }
+}
+
 fn quoted_at(text: &str, index: usize) -> bool {
     let mut quote = None;
     let mut at = 0;
     while at < text.len() && at < index {
         let ch = text[at..].chars().next().unwrap_or('\0');
-        if quote.is_none() && (ch == '"' || ch == '\'') {
+        if quote.is_none() && is_quote_mark(text, at, ch) {
             quote = Some(ch);
-        } else if quote == Some(ch) {
+        } else if quote == Some(ch) && is_quote_mark(text, at, ch) {
             quote = None;
         }
         at += ch.len_utf8();
@@ -2156,14 +2197,36 @@ fn quoted_at(text: &str, index: usize) -> bool {
     quote.is_some()
 }
 
+/// Drop quoted spans so logo text such as `"WIDE"` is not an aspect cue.
+pub(crate) fn without_quoted_spans(text: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut index = 0;
+    while index < text.len() {
+        let ch = text[index..].chars().next().unwrap_or('\0');
+        let len = ch.len_utf8();
+        if quote.is_none() && is_quote_mark(text, index, ch) {
+            quote = Some(ch);
+            out.push(' ');
+        } else if quote == Some(ch) && is_quote_mark(text, index, ch) {
+            quote = None;
+            out.push(' ');
+        } else if quote.is_none() {
+            out.push(ch);
+        }
+        index += len;
+    }
+    out
+}
+
 fn split_outside_quotes<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
     let mut quote = None;
     let mut index = 0;
     while index < text.len() {
         let ch = text[index..].chars().next()?;
-        if quote.is_none() && (ch == '"' || ch == '\'') {
+        if quote.is_none() && is_quote_mark(text, index, ch) {
             quote = Some(ch);
-        } else if quote == Some(ch) {
+        } else if quote == Some(ch) && is_quote_mark(text, index, ch) {
             quote = None;
         } else if quote.is_none() && text[index..].starts_with(sep) {
             return Some((&text[..index], &text[index + sep.len()..]));
@@ -2298,6 +2361,11 @@ pub fn draft_to_generate_args(draft: &GenerateDraft, message: &str) -> (String, 
                     dst.insert(k.clone(), v.clone());
                 }
             }
+            if let Some(n) = draft.meta.series_count.filter(|n| *n > 1) {
+                let n = genmeta::clamp_quantity(n);
+                dst.insert("seriesCount".into(), json!(n));
+                dst.insert("quantity".into(), json!(1));
+            }
         }
         ("run_session".into(), series)
     } else {
@@ -2395,6 +2463,60 @@ mod tests {
             classify("game icon of example-blue-teapot", &d),
             Flow::Generate
         );
+    }
+
+    #[test]
+    fn setting_answer_does_not_replace_the_draft_subject() {
+        let pins = [example_pin(
+            "cat-lora",
+            "cat_trigger",
+            Some("cat"),
+            "character",
+        )];
+        assert!(pin_subject_conflict("Outdoor daylight", "Draw a cat", &pins).is_none());
+        let conflict = pin_subject_conflict("draw a dog", "Draw a cat", &pins).expect("conflict");
+        assert_eq!(conflict.user_subject, "dog");
+        assert_eq!(conflict.pin_subject, "cat");
+    }
+
+    #[test]
+    fn apostrophe_does_not_hide_a_later_variation_count() {
+        assert_eq!(
+            counted_variation("Draw a cat's portrait, four variations of the same scene"),
+            Some(4)
+        );
+        assert_eq!(
+            counted_variation("Draw example-cat, \"set 3 variations\", 2 variations of the scene"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn accented_subject_choices_keep_letters() {
+        let pair = either_subject_pair("Draw a café or a crêpe").expect("pair");
+        assert_eq!(pair.0, "café");
+        assert_eq!(pair.1, "crêpe");
+        let marked = either_subject_pair("Draw a cafe\u{0301} or a cre\u{0302}pe").expect("marks");
+        assert_eq!(marked.0, "cafe\u{0301}");
+        assert_eq!(marked.1, "cre\u{0302}pe");
+    }
+
+    #[test]
+    fn held_series_count_rebuilds_the_session() {
+        let draft = GenerateDraft {
+            modality: "series".into(),
+            prompt: "portrait of example-dog".into(),
+            meta: DraftMeta {
+                series_count: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (ty, args) = draft_to_generate_args(&draft, "example-dog instead");
+        assert_eq!(ty, "run_session");
+        assert_eq!(args["seriesCount"], 4);
+        assert_eq!(args["quantity"], 1);
+        assert_eq!(args["goal"], "portrait of example-dog");
     }
 
     #[test]
