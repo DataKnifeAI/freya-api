@@ -4463,6 +4463,27 @@ pub async fn chat(State(state): State<AppState>, Json(req): Json<ChatRequest>) -
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Still-image fast path. Open interviews stay on the converse planner, matching
+/// the motion branch's `keep_interview` guard.
+fn selects_still_generation(
+    confirm: bool,
+    keep_interview: bool,
+    media_ask: crate::router::DirectMedia,
+    route_still: bool,
+    chat_not_media: bool,
+    heuristic_generate: bool,
+    flow: crate::draft::Flow,
+) -> bool {
+    !confirm
+        && !keep_interview
+        && (matches!(
+            media_ask,
+            crate::router::DirectMedia::Picture | crate::router::DirectMedia::Series
+        ) || (route_still
+            && !chat_not_media
+            && (heuristic_generate || flow == crate::draft::Flow::Generate)))
+}
+
 async fn chat_run(
     state: AppState,
     mut req: ChatRequest,
@@ -4626,6 +4647,8 @@ async fn chat_run(
     // Pin / install / unpin tool turns must stay on the converse path (not generate).
     let heuristic_generate = !req.confirm
         && !crate::draft::looks_like_asset_tool_intent(&req.message)
+        && (!crate::draft::looks_like_open_media_request(&req.message)
+            || crate::draft::wants_generate_anyway(&req.message))
         && (route.modality.is_motion()
             || matches!(
                 media_ask,
@@ -4641,6 +4664,12 @@ async fn chat_run(
                     || media_ask != crate::router::DirectMedia::None))
             || crate::genmeta::wants_reuse(&req.message)
             || crate::draft::wants_generate_anyway(&req.message));
+
+    // Help-me / open requests stay in interview even when the wording also
+    // matches a still or motion ask ("help me make a picture").
+    let keep_interview =
+        flow == crate::draft::Flow::Interview && !crate::draft::wants_generate_anyway(&req.message);
+    let heuristic_generate = heuristic_generate && !keep_interview;
 
     if heuristic_generate {
         flow = if draft.has_prior_generate() && crate::draft::looks_like_delta(&req.message) {
@@ -4663,6 +4692,8 @@ async fn chat_run(
                 .collect::<Vec<_>>(),
         )
     } else if !req.confirm
+        && !keep_interview
+        && !crate::draft::looks_like_open_media_request(&req.message)
         && (route.modality.is_motion()
             || matches!(
                 media_ask,
@@ -4713,14 +4744,15 @@ async fn chat_run(
                 args,
             }],
         )
-    } else if !req.confirm
-        && (matches!(
-            media_ask,
-            crate::router::DirectMedia::Picture | crate::router::DirectMedia::Series
-        ) || (route.modality.is_still_image()
-            && !crate::router::message_is_chat_not_media(&req.message)
-            && (heuristic_generate || flow == crate::draft::Flow::Generate)))
-    {
+    } else if selects_still_generation(
+        req.confirm,
+        keep_interview,
+        media_ask,
+        route.modality.is_still_image(),
+        crate::router::message_is_chat_not_media(&req.message),
+        heuristic_generate,
+        flow,
+    ) {
         draft = crate::draft::apply_message(&draft, &req.message, flow);
         draft_applied = true;
         if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
@@ -4866,7 +4898,14 @@ async fn chat_run(
         if let Some(f) = parsed.flow {
             // Heuristic interview/guidance wins over a noisy model that emits generate.
             // Heuristic generate / ready scene must not be vetoed by model `interview`.
-            if flow == crate::draft::Flow::Interview
+            if keep_interview
+                && matches!(
+                    f,
+                    crate::draft::Flow::Generate | crate::draft::Flow::Iterate
+                )
+            {
+                // keep interview; open or pending drafts do not follow a model generate
+            } else if flow == crate::draft::Flow::Interview
                 && f == crate::draft::Flow::Generate
                 && !crate::draft::wants_generate_anyway(&req.message)
                 && !crate::draft::ready_syntax(&req.message)
@@ -4892,6 +4931,7 @@ async fn chat_run(
         (parsed.reply, parsed.actions)
     };
 
+    let draft_before_patch = draft.clone();
     let answered_before_patch = draft.interview.answered.clone();
     let pending_before_patch = draft.interview.pending.clone();
     let explicit_topic = req
@@ -4972,13 +5012,21 @@ async fn chat_run(
     // do not also pop the new pending[0].
     if !draft_applied {
         let advance_pending = explicit_topic.is_none() && !patch_handled_answer;
-        draft = crate::draft::apply_message_with(&draft, &req.message, flow, advance_pending);
+        draft = crate::draft::apply_message_with_prior(
+            &draft,
+            &draft_before_patch,
+            &req.message,
+            flow,
+            advance_pending,
+        );
     }
     if let Some(topic) = explicit_topic.as_deref() {
         crate::draft::mark_topic_answered(&mut draft, topic);
     }
     // Model churn often re-lists answered topics in draftPatch.pending — drop them.
     crate::draft::scrub_answered_from_pending(&mut draft);
+    // A readiness patch must not leave an open request ready with no topics.
+    crate::draft::ensure_open_interview_topics(&mut draft, &req.message);
 
     // Obvious guidance never renders. Interview flow drops generate_* unless override.
     // bare_ack_after_image was computed from the incoming session draft (pre-apply).
@@ -5041,6 +5089,7 @@ async fn chat_run(
     if !req.confirm
         && matches!(mode.as_str(), "auto" | "yolo")
         && draft.is_auto_continue_ready()
+        && !crate::draft::open_request_awaiting_answers(&draft, &req.message)
         && !bare_ack_after_image
         && !crate::draft::looks_like_asset_tool_intent(&req.message)
         && !planned.iter().any(|a| {
@@ -10003,5 +10052,60 @@ mod route_footer_tests {
             "framing must remain pending when patch already advanced mood"
         );
         assert!(!next.interview.answered.iter().any(|t| t == "framing"));
+    }
+
+    #[test]
+    fn open_picture_ask_skips_still_generation_branch() {
+        let msg = "Let's make a picture of a cat in a room";
+        assert_eq!(
+            crate::router::direct_media_ask(msg),
+            crate::router::DirectMedia::Picture
+        );
+        assert_eq!(
+            crate::draft::classify(msg, &crate::draft::GenerateDraft::default()),
+            crate::draft::Flow::Interview
+        );
+        assert!(
+            !selects_still_generation(
+                false,
+                true,
+                crate::router::DirectMedia::Picture,
+                true,
+                false,
+                false,
+                crate::draft::Flow::Interview,
+            ),
+            "an open picture ask stays in interview"
+        );
+        assert!(
+            !selects_still_generation(
+                false,
+                true,
+                crate::router::DirectMedia::Series,
+                false,
+                false,
+                false,
+                crate::draft::Flow::Interview,
+            ),
+            "an open series ask stays in interview"
+        );
+        assert!(selects_still_generation(
+            false,
+            false,
+            crate::router::DirectMedia::Picture,
+            true,
+            false,
+            true,
+            crate::draft::Flow::Generate,
+        ));
+        assert!(selects_still_generation(
+            false,
+            false,
+            crate::router::DirectMedia::None,
+            true,
+            false,
+            true,
+            crate::draft::Flow::Generate,
+        ));
     }
 }

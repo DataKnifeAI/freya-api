@@ -561,6 +561,13 @@ fn is_whole_message_redo(lower: &str) -> bool {
     )
 }
 
+/// The whole message confirms a render and names no new scene.
+/// "generate it" and "draw it" are this. "draw a cat at night" is not.
+pub fn whole_message_render_confirm(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    !lower.is_empty() && is_whole_message_redo(&lower)
+}
+
 /// Obvious "help me decide". Not every question, and not a look they want seen.
 fn obvious_guidance(lower: &str) -> bool {
     const HOLDS: &[&str] = &[
