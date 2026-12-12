@@ -616,10 +616,7 @@ fn phrase_match(haystack: &str, needle: &str, want_negated: bool) -> bool {
     while let Some(at) = haystack[from..].find(needle) {
         let idx = from + at;
         let prefix = &haystack[..idx];
-        let clause = prefix
-            .rsplit(['.', ';', '!', '?'])
-            .next()
-            .unwrap_or(prefix);
+        let clause = prefix.rsplit(['.', ';', '!', '?']).next().unwrap_or(prefix);
         if clause_negated(clause) == want_negated {
             return true;
         }
