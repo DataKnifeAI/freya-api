@@ -1237,9 +1237,12 @@ pub fn apply_message_with_prior(
                 // Short freeform answers advance the first open topic — unless the caller
                 // already recorded the answered topic (chip / draftPatch) this turn,
                 // or a typed size answer already completed size/aspect/format.
+                // A new open request is a subject, even when the model copies it into the prompt.
+                // Completing the next pending topic would mark the interview answered and let Auto generate.
                 if introduced
                     && advance_pending
                     && !size_completed
+                    && !looks_like_open_media_request(msg)
                     && !out.interview.pending.is_empty()
                 {
                     let topic = out.interview.pending[0].clone();
@@ -2499,6 +2502,33 @@ mod tests {
         assert!(!completed.interview.pending.iter().any(|t| t == "setting"));
         assert!(completed.interview.answered.iter().any(|t| t == "setting"));
         assert!(completed.interview.pending.iter().any(|t| t == "mood"));
+
+        let mid_interview = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject running in a race, night track".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into()],
+                answered: vec!["setting".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let open = "Let's make a picture of a cat in a room";
+        assert!(looks_like_open_media_request(open));
+        let copied_open = merge_patch(
+            &mid_interview,
+            &json!({
+                "prompt": open,
+                "status": "interviewing",
+                "interview": { "pending": ["mood"], "answered": ["setting"] }
+            }),
+        );
+        let still_open =
+            apply_message_with_prior(&copied_open, &mid_interview, open, Flow::Interview, true);
+        assert!(still_open.interview.pending.iter().any(|t| t == "mood"));
+        assert!(!still_open.interview.answered.iter().any(|t| t == "mood"));
+        assert_eq!(still_open.status, "interviewing");
+        assert!(!still_open.is_auto_continue_ready());
     }
 
     #[test]
