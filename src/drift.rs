@@ -500,7 +500,9 @@ fn subject_noun_for_turn(message: &str) -> Option<String> {
 
 fn subject_phrase(message: &str) -> Option<String> {
     let lower = strip_leading_polite(message).to_lowercase();
-    let cut = [" on ", " in ", " at ", " under ", " beside "]
+    // "with" ends the subject the same way "in" does. "mountain cabin with a
+    // chimney" stays "mountain cabin"; "mountain gorilla" stays whole.
+    let cut = [" on ", " in ", " at ", " under ", " beside ", " with "]
         .iter()
         .filter_map(|prep| lower.find(prep))
         .min()
@@ -592,17 +594,13 @@ fn render_command(message: &str) -> bool {
 
 fn typed_interview_answer(message: &str) -> bool {
     // "Render a teapot" is an explicit render, same as draw/generate/paint.
-    // "Outdoor daylight" is not, so it can still answer a pending setting.
+    // "Change the subject to a teapot" is a replacement, not a setting answer.
+    // "Outdoor daylight" and a long setting description still answer the topic.
     let lower = message.to_ascii_lowercase();
-    if wants_new_chat(message)
+    !(wants_new_chat(message)
         || crate::router::direct_media_ask(message) != crate::router::DirectMedia::None
         || render_command(&lower)
-    {
-        return false;
-    }
-    // Length alone does not reject a setting description.
-    // Explicit renders and new-chat requests already returned above.
-    true
+        || replaces_subject(message))
 }
 
 fn is_weather_value(word: &str) -> bool {
@@ -1166,12 +1164,64 @@ fn second_new_subject_after_decline(
 }
 
 const STOP: &[&str] = &[
-    "the", "and", "for", "with", "from", "that", "this", "then", "than", "into", "onto", "just",
-    "don't", "dont", "could", "would", "please", "make", "draw", "show", "image", "picture",
-    "still", "photo", "generate", "create", "render", "paint", "video", "clip", "gif", "want",
-    "need", "help", "some", "more", "same", "like", "keep", "only", "change", "new", "now", "also",
-    "instead", "chat", "session", "start", "over", "here", "going", "about", "after", "before",
-    "while", "anyway",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "then",
+    "than",
+    "into",
+    "onto",
+    "just",
+    "don't",
+    "dont",
+    "could",
+    "would",
+    "please",
+    "make",
+    "draw",
+    "show",
+    "image",
+    "picture",
+    "still",
+    "photo",
+    "generate",
+    "create",
+    "render",
+    "paint",
+    "sketch",
+    "illustrate",
+    "video",
+    "clip",
+    "gif",
+    "want",
+    "need",
+    "help",
+    "some",
+    "more",
+    "same",
+    "like",
+    "keep",
+    "only",
+    "change",
+    "new",
+    "now",
+    "also",
+    "instead",
+    "chat",
+    "session",
+    "start",
+    "over",
+    "here",
+    "going",
+    "about",
+    "after",
+    "before",
+    "while",
+    "anyway",
 ];
 
 const ADJECTIVES: &[&str] = &[
@@ -2574,5 +2624,75 @@ mod tests {
             )),
             DriftVerdict::Stay
         );
+    }
+
+    #[test]
+    fn attachments_render_verbs_and_replacements_keep_their_roles() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut cabin = input(
+            "Draw a mountain cabin with a chimney",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        cabin.draft_prompt = "mountain cabin";
+        cabin.goal = "mountain cabin";
+        cabin.subject = "mountain cabin";
+        assert_eq!(evaluate(&cabin), DriftVerdict::Stay);
+        cabin.message = "Draw a mountain gorilla";
+        match evaluate(&cabin) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("gorilla"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+
+        let mut fox = input(
+            "Please sketch the fox",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        fox.draft_prompt = "fox";
+        fox.goal = "fox";
+        fox.subject = "fox";
+        fox.pending_topic = Some("setting");
+        assert_eq!(evaluate(&fox), DriftVerdict::Stay);
+        fox.message = "Please illustrate the fox";
+        assert_eq!(evaluate(&fox), DriftVerdict::Stay);
+        fox.message = "Please sketch the teapot";
+        match evaluate(&fox) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+                assert!(!s.new_subject.contains("sketch"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        fox.message = "Please illustrate the teapot";
+        match evaluate(&fox) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+                assert!(!s.new_subject.contains("illustrate"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        fox.message = "Change the subject to a teapot instead of the fox";
+        match evaluate(&fox) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        fox.message = "A quiet garden behind the house with a low stone wall";
+        assert_eq!(evaluate(&fox), DriftVerdict::Stay);
     }
 }
