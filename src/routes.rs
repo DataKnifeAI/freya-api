@@ -4636,6 +4636,7 @@ async fn chat_run(
             }
         }
     }
+    let inbound_draft = draft.clone();
     // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
@@ -5181,9 +5182,90 @@ async fn chat_run(
         }
     }
 
+    // Cheap drift check after planning. A fork suggestion holds generate so the
+    // new subject does not inherit the old draft, complaints, or keep-list.
+    let message_pairs: Vec<(String, String)> = req
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    let recent_turns = crate::drift::recent_user_turns(&message_pairs, &req.message);
+    let turn_count = crate::drift::user_turn_count(&message_pairs, &req.message);
+    let keep_list = crate::drift::keep_list_from_session(req.session.as_ref());
+    let pin_names: Vec<String> = req
+        .loras
+        .iter()
+        .map(|l| l.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+    let last_ids = crate::drift::last_artifact_ids_from_session(req.session.as_ref());
+    let declined_owned = crate::drift::declined_for_from_session(req.session.as_ref());
+    let session_goal = req
+        .session
+        .as_ref()
+        .and_then(|s| s.get("goal"))
+        .and_then(|g| g.as_str())
+        .unwrap_or("");
+    let session_subject = req
+        .session
+        .as_ref()
+        .and_then(|s| s.get("subject"))
+        .and_then(|g| g.as_str())
+        .unwrap_or("");
+    let series_open = inbound_draft.modality.eq_ignore_ascii_case("series")
+        || !keep_list.is_empty()
+        || req.message.to_ascii_lowercase().contains("panel");
+    let drift_verdict = crate::drift::evaluate(&crate::drift::DriftInput {
+        message: &req.message,
+        draft_prompt: &inbound_draft.prompt,
+        goal: session_goal,
+        subject: session_subject,
+        keep_list: &keep_list,
+        recent_user_turns: &recent_turns,
+        turn_count,
+        modality: &inbound_draft.modality,
+        pin_names: &pin_names,
+        last_artifact_ids: &last_ids,
+        declined_for: declined_owned.as_deref(),
+        series_open,
+    });
+    let mut fork_suggestion: Option<crate::drift::ForkSuggestion> = None;
+    let hold_for_drift = !req.confirm
+        && matches!(
+            drift_verdict,
+            crate::drift::DriftVerdict::SuggestFork(_)
+                | crate::drift::DriftVerdict::AskPinConflict { .. }
+        );
+    if hold_for_drift {
+        planned.retain(|a| {
+            !matches!(
+                a.action_type.as_str(),
+                "generate_image" | "generate_video" | "run_session"
+            )
+        });
+        draft = inbound_draft.clone();
+        match &drift_verdict {
+            crate::drift::DriftVerdict::SuggestFork(s) => {
+                reply = s.text.clone();
+                fork_suggestion = Some(s.clone());
+                flow = crate::draft::Flow::Interview;
+            }
+            crate::drift::DriftVerdict::AskPinConflict {
+                new_subject,
+                current_subject,
+            } => {
+                reply = format!(
+                    "A pinned resource still matches {current_subject}, and this turn looks like {new_subject}. Keep the pin, switch subject, or unpin before generating?"
+                );
+                flow = crate::draft::Flow::Interview;
+            }
+            crate::drift::DriftVerdict::Stay => {}
+        }
+    }
+
     // First prompt looks up the subject (installed first, then each Civitai type).
     // The fan-out replaces any single search the planner already chose so types are not dropped.
-    let lookup_results = if initial_turn {
+    let lookup_results = if initial_turn && !hold_for_drift {
         planned.retain(|a| a.action_type != "search_civitai");
         phase.emit("Searching");
         run_initial_subject_lookup(&state, &req.message).await
@@ -5321,7 +5403,7 @@ async fn chat_run(
     };
     let mut auto_pinned_name: Option<String> = None;
     let mut proposed_pin_name: Option<String> = None;
-    if !req.confirm {
+    if !req.confirm && !hold_for_drift {
         if let Some(card) = pick_high_confidence_lora_match(&loras, &pin_query, &env.loras).cloned()
         {
             let args = pin_args_from_lookup_card(&card);
@@ -5504,6 +5586,10 @@ async fn chat_run(
         "automationMode": mode,
         "flow": flow.as_str(),
         "draft": draft.to_value(),
+        "forkSuggestion": fork_suggestion
+            .as_ref()
+            .map(crate::drift::suggestion_json)
+            .unwrap_or(Value::Null),
         "route": route,
         "routeContext": {
             "backend": footer_backend,

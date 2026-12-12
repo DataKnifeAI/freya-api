@@ -1059,6 +1059,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_session_fork_fields_round_trip() {
+        let root = std::env::temp_dir().join(format!(
+            "freya-api-example-workspace-fork-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = UserStore::open(root.clone()).await.expect("open store");
+        let user = "example-user";
+        let mut ws = example_workspace("example-session-fork");
+        ws.sessions = json!([
+            {
+                "id": "example-session-fork",
+                "title": "example-red-fox",
+                "session": {
+                    "goal": "example-red-fox still",
+                    "subject": "example-red-fox",
+                    "pinnedLoras": [{ "name": "example-style-pin", "path": "loras/example-style-pin.safetensors" }],
+                    "messages": [],
+                    "draft": { "prompt": "example-red-fox on a mossy log", "status": "idle" },
+                    "fork": {
+                        "declinedFor": "example-blue-teapot",
+                        "suggestion": {
+                            "kind": "fork",
+                            "newSubject": "example-blue-teapot",
+                            "currentSubject": "example-red-fox"
+                        }
+                    }
+                }
+            }
+        ]);
+        store
+            .save_workspace(user, &ws, None)
+            .await
+            .expect("save fork session");
+        let loaded = store.load_workspace(user).await;
+        let row = loaded
+            .sessions
+            .as_array()
+            .and_then(|a| a.first())
+            .expect("session row");
+        let fork = row
+            .get("session")
+            .and_then(|s| s.get("fork"))
+            .expect("fork blob");
+        assert_eq!(
+            fork.get("declinedFor").and_then(|v| v.as_str()),
+            Some("example-blue-teapot")
+        );
+        assert_eq!(
+            fork.get("suggestion")
+                .and_then(|s| s.get("newSubject"))
+                .and_then(|v| v.as_str()),
+            Some("example-blue-teapot")
+        );
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
     async fn workspace_ui_round_trips_through_save_and_load() {
         let root = std::env::temp_dir().join(format!(
             "freya-api-example-workspace-ui-{}",

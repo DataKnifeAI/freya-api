@@ -1,0 +1,882 @@
+//! Cheap topic-drift heuristics and a classifier hook for ties.
+//!
+//! Drift is a new subject, series, or destination while the old draft is still
+//! in the session. Same-subject slot changes (lighting, pose, crop, weather,
+//! seed, retry, asset install talk, complaints) are not drift.
+//!
+//! Fixtures and comments stay generic (`example-*`).
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+/// Thread length after which a long chat should offer a fork on a new subject.
+pub const FORK_TURN_THRESHOLD: usize = 12;
+
+/// Adjacent-window noun-bag cosine below this counts as a topic drop.
+pub const OVERLAP_DROP: f64 = 0.2;
+
+const WINDOW_TURNS: usize = 4;
+
+/// Optional classifier used only when cheap signals disagree.
+/// Input: user turn, draft subject, last artifact ids, pin names.
+/// Output: intent, competing intent, settling slot. It cannot emit a generate prompt.
+#[derive(Debug, Clone)]
+pub struct DriftTieInput<'a> {
+    pub user_turn: &'a str,
+    pub draft_subject: &'a str,
+    pub last_artifact_ids: &'a [String],
+    pub pin_names: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftTieOutput {
+    pub intent: String,
+    pub competing_intent: String,
+    pub settling_slot: String,
+}
+
+pub type DriftClassifier = fn(&DriftTieInput<'_>) -> DriftTieOutput;
+
+#[derive(Debug, Clone)]
+pub struct DriftInput<'a> {
+    pub message: &'a str,
+    pub draft_prompt: &'a str,
+    pub goal: &'a str,
+    pub subject: &'a str,
+    pub keep_list: &'a [String],
+    pub recent_user_turns: &'a [String],
+    pub turn_count: usize,
+    pub modality: &'a str,
+    pub pin_names: &'a [String],
+    pub last_artifact_ids: &'a [String],
+    pub declined_for: Option<&'a str>,
+    pub series_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForkSuggestion {
+    pub new_subject: String,
+    pub current_subject: String,
+    pub text: String,
+    pub pin_conflict: bool,
+    pub chips: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DriftVerdict {
+    Stay,
+    SuggestFork(ForkSuggestion),
+    AskPinConflict {
+        new_subject: String,
+        current_subject: String,
+    },
+}
+
+/// Cheap default classifier. No model call. Does not write a generate prompt.
+pub fn default_drift_classifier(input: &DriftTieInput<'_>) -> DriftTieOutput {
+    let lower = input.user_turn.to_ascii_lowercase();
+    let new_noun = head_noun(input.user_turn).unwrap_or_default();
+    let old = current_subject_label(input.draft_subject, "", "");
+    if looks_like_pronoun_or_ordinal(input.user_turn) && !new_noun.is_empty() {
+        return DriftTieOutput {
+            intent: "iterate".into(),
+            competing_intent: "new-subject".into(),
+            settling_slot: "reference".into(),
+        };
+    }
+    if lower.contains("also") && !new_noun.is_empty() {
+        return DriftTieOutput {
+            intent: "add-to-scene".into(),
+            competing_intent: "new-subject".into(),
+            settling_slot: "subject".into(),
+        };
+    }
+    let pin_hits_old = input.pin_names.iter().any(|p| pin_matches_subject(p, &old));
+    if pin_hits_old && !new_noun.is_empty() && !subject_overlap(&new_noun, &old) {
+        return DriftTieOutput {
+            intent: "new-subject".into(),
+            competing_intent: "keep-pin-subject".into(),
+            settling_slot: "pin".into(),
+        };
+    }
+    DriftTieOutput {
+        intent: "stay".into(),
+        competing_intent: "new-subject".into(),
+        settling_slot: "subject".into(),
+    }
+}
+
+pub fn evaluate(input: &DriftInput<'_>) -> DriftVerdict {
+    evaluate_with(input, default_drift_classifier)
+}
+
+pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> DriftVerdict {
+    let message = input.message.trim();
+    if message.is_empty() {
+        return DriftVerdict::Stay;
+    }
+    if is_chat_or_tool_turn(message) {
+        return DriftVerdict::Stay;
+    }
+
+    let current = current_subject_label(input.draft_prompt, input.goal, input.subject);
+    if current.is_empty() {
+        return DriftVerdict::Stay;
+    }
+
+    let new_noun = head_noun(message);
+    let noun_is_new = new_noun
+        .as_deref()
+        .map(|n| !subject_blob_contains(&current, input, n))
+        .unwrap_or(false);
+    // Slot deltas stay when they do not introduce a new subject.
+    if crate::draft::looks_like_delta(message) && !noun_is_new {
+        return DriftVerdict::Stay;
+    }
+    if is_slot_only_turn(message) && !noun_is_new {
+        return DriftVerdict::Stay;
+    }
+    let explicit_fork = wants_new_chat(message);
+    let destination_change = destination_changed(message, input.modality);
+    let correction_replace = correction_replaces_subject(message, &current);
+    let instead_or_new = said_instead_or_new_image(message);
+    let keep_this_chat = said_keep_this_chat(message);
+    let overlap = noun_overlap(message, input.recent_user_turns);
+    let overlap_drop = overlap < OVERLAP_DROP
+        && !looks_like_pronoun_or_ordinal(message)
+        && !crate::draft::looks_like_delta(message);
+    let signals_disagree = signals_disagree(message, input, noun_is_new, &current);
+
+    if let Some(declined) = input.declined_for.map(str::trim).filter(|s| !s.is_empty()) {
+        let same_declined = new_noun
+            .as_deref()
+            .map(|n| subject_overlap(n, declined))
+            .unwrap_or(false)
+            || subject_overlap(message, declined);
+        if same_declined && !second_new_subject_after_decline(input, declined, new_noun.as_deref())
+        {
+            return DriftVerdict::Stay;
+        }
+    }
+
+    if !noun_is_new && !explicit_fork && !destination_change && !correction_replace {
+        return DriftVerdict::Stay;
+    }
+
+    if pin_conflicts(input.pin_names, &current, new_noun.as_deref())
+        && noun_is_new
+        && !explicit_fork
+    {
+        return DriftVerdict::AskPinConflict {
+            new_subject: new_noun.clone().unwrap_or_else(|| message.to_string()),
+            current_subject: current,
+        };
+    }
+
+    if instead_or_new && !keep_this_chat && !explicit_fork {
+        // New subject with "instead" / "new image": stay, reset draft subject later in UI.
+        if input.turn_count <= FORK_TURN_THRESHOLD && !input.series_open {
+            return DriftVerdict::Stay;
+        }
+    }
+
+    let long_or_series = input.turn_count > FORK_TURN_THRESHOLD || input.series_open;
+    let should_fork = explicit_fork
+        || (noun_is_new && long_or_series)
+        || (destination_change && noun_is_new && input.turn_count > FORK_TURN_THRESHOLD)
+        || (correction_replace && input.turn_count > FORK_TURN_THRESHOLD)
+        || (overlap_drop && noun_is_new && input.turn_count > FORK_TURN_THRESHOLD);
+    let mut should_fork = should_fork;
+
+    if signals_disagree {
+        let tie = classifier(&DriftTieInput {
+            user_turn: message,
+            draft_subject: &current,
+            last_artifact_ids: input.last_artifact_ids,
+            pin_names: input.pin_names,
+        });
+        // Classifier cannot emit a generate prompt. Ties that settle on
+        // reference or stay keep the current chat.
+        if tie.intent == "iterate" || tie.intent == "stay" || tie.settling_slot == "reference" {
+            should_fork = false;
+        } else if tie.intent == "new-subject"
+            && (input.turn_count > FORK_TURN_THRESHOLD || input.series_open)
+        {
+            should_fork = true;
+        }
+        let _ = tie.competing_intent;
+    }
+
+    if !should_fork {
+        return DriftVerdict::Stay;
+    }
+
+    let new_subject = new_noun.unwrap_or_else(|| short_label(message));
+    DriftVerdict::SuggestFork(build_suggestion(&new_subject, &current, false))
+}
+
+pub fn suggestion_json(suggestion: &ForkSuggestion) -> Value {
+    json!({
+        "kind": "fork",
+        "newSubject": suggestion.new_subject,
+        "currentSubject": suggestion.current_subject,
+        "text": suggestion.text,
+        "pinConflict": suggestion.pin_conflict,
+        "chips": suggestion.chips,
+    })
+}
+
+pub fn keep_list_from_session(session: Option<&Value>) -> Vec<String> {
+    let Some(sess) = session else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let push_list = |raw: Option<&Value>, out: &mut Vec<String>| {
+        if let Some(arr) = raw.and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    };
+    push_list(sess.get("keepList"), &mut out);
+    if let Some(draft) = sess.get("draft") {
+        push_list(draft.get("keepList"), &mut out);
+    }
+    out
+}
+
+pub fn declined_for_from_session(session: Option<&Value>) -> Option<String> {
+    session
+        .and_then(|s| s.get("fork"))
+        .and_then(|f| f.get("declinedFor"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn last_artifact_ids_from_session(session: Option<&Value>) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(id) = session
+        .and_then(|s| s.get("draft"))
+        .and_then(|d| d.get("lastArtifactId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ids.push(id.to_string());
+    }
+    ids
+}
+
+pub fn recent_user_turns(messages: &[(String, String)], current: &str) -> Vec<String> {
+    let mut turns: Vec<String> = messages
+        .iter()
+        .filter(|(role, _)| role.eq_ignore_ascii_case("user"))
+        .map(|(_, content)| content.clone())
+        .collect();
+    if turns.last().map(|t| t.as_str()) != Some(current) {
+        turns.push(current.to_string());
+    }
+    let start = turns.len().saturating_sub(WINDOW_TURNS + 1);
+    turns[start..].to_vec()
+}
+
+pub fn user_turn_count(messages: &[(String, String)], current: &str) -> usize {
+    let mut n = messages
+        .iter()
+        .filter(|(role, _)| role.eq_ignore_ascii_case("user"))
+        .count();
+    let current_already = messages.iter().any(|(role, content)| {
+        role.eq_ignore_ascii_case("user") && content.trim() == current.trim()
+    });
+    if !current_already {
+        n += 1;
+    }
+    n
+}
+
+fn build_suggestion(new_subject: &str, current: &str, pin_conflict: bool) -> ForkSuggestion {
+    let text = format!(
+        "This looks like a new subject, {new_subject}. The current chat is still on {current}. Start a new chat with your pins and settings, or keep going here and replace the draft?"
+    );
+    ForkSuggestion {
+        new_subject: new_subject.to_string(),
+        current_subject: current.to_string(),
+        text,
+        pin_conflict,
+        chips: vec![
+            json!({"id": "new-chat", "label": "New chat", "value": "new-chat"}),
+            json!({"id": "keep-here", "label": "Keep going here", "value": "keep-here"}),
+            json!({"id": "keep-unpin", "label": "Keep going and unpin", "value": "keep-unpin"}),
+            json!({"id": "dismiss", "label": "Dismiss", "value": "dismiss"}),
+        ],
+    }
+}
+
+fn current_subject_label(draft_prompt: &str, goal: &str, subject: &str) -> String {
+    for raw in [subject, draft_prompt, goal] {
+        let t = raw.trim();
+        if !t.is_empty() {
+            if let Some(n) = head_noun(t) {
+                return n;
+            }
+            return short_label(t);
+        }
+    }
+    String::new()
+}
+
+fn short_label(text: &str) -> String {
+    let t = text.trim().replace('\n', " ");
+    t.chars().take(40).collect()
+}
+
+fn subject_blob_contains(current: &str, input: &DriftInput<'_>, noun: &str) -> bool {
+    if subject_overlap(noun, current) {
+        return true;
+    }
+    if subject_overlap(noun, input.draft_prompt)
+        || subject_overlap(noun, input.goal)
+        || subject_overlap(noun, input.subject)
+    {
+        return true;
+    }
+    input.keep_list.iter().any(|k| subject_overlap(noun, k))
+}
+
+fn subject_overlap(a: &str, b: &str) -> bool {
+    let aa = normalize_token(a);
+    let bb = normalize_token(b);
+    if aa.is_empty() || bb.is_empty() {
+        return false;
+    }
+    aa == bb || aa.contains(&bb) || bb.contains(&aa)
+}
+
+fn normalize_token(raw: &str) -> String {
+    raw.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+fn head_noun(message: &str) -> Option<String> {
+    let tokens = content_nouns(message);
+    tokens.into_iter().next()
+}
+
+fn content_nouns(message: &str) -> Vec<String> {
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(str::trim)
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| !STOP.contains(&w.as_str()) && !SLOT_WORDS.contains(&w.as_str()))
+        .collect()
+}
+
+fn noun_overlap(message: &str, recent: &[String]) -> f64 {
+    let current = bag(&content_nouns(message));
+    if current.is_empty() {
+        return 1.0;
+    }
+    let mut window = HashMap::new();
+    let start = recent.len().saturating_sub(WINDOW_TURNS);
+    for turn in &recent[start..] {
+        if turn.trim().eq_ignore_ascii_case(message.trim()) {
+            continue;
+        }
+        for (k, v) in bag(&content_nouns(turn)) {
+            *window.entry(k).or_insert(0.0) += v;
+        }
+    }
+    if window.is_empty() {
+        return 1.0;
+    }
+    cosine(&current, &window)
+}
+
+fn bag(tokens: &[String]) -> HashMap<String, f64> {
+    let mut map = HashMap::new();
+    for t in tokens {
+        *map.entry(t.clone()).or_insert(0.0) += 1.0;
+    }
+    map
+}
+
+fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+    let mut dot = 0.0;
+    let mut na = 0.0;
+    let mut nb = 0.0;
+    for v in a.values() {
+        na += v * v;
+    }
+    for v in b.values() {
+        nb += v * v;
+    }
+    let keys: HashSet<&String> = a.keys().chain(b.keys()).collect();
+    for k in keys {
+        let av = a.get(k).copied().unwrap_or(0.0);
+        let bv = b.get(k).copied().unwrap_or(0.0);
+        dot += av * bv;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn is_chat_or_tool_turn(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    if crate::draft::looks_like_asset_tool_intent(message) {
+        return true;
+    }
+    if crate::draft::wants_generate_anyway(message) || crate::draft::is_ready_confirm(message) {
+        return true;
+    }
+    const KEYS: &[&str] = &[
+        "try again",
+        "that's wrong",
+        "thats wrong",
+        "make it better",
+        "fix it",
+        "try harder",
+    ];
+    KEYS.iter().any(|k| m.contains(k))
+}
+
+fn is_slot_only_turn(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    const NOT: &[&str] = &[
+        "lighting",
+        "light warmer",
+        "warmer",
+        "cooler",
+        "pose",
+        "crop",
+        "weather",
+        "seed",
+        "wrong",
+        "complaint",
+    ];
+    NOT.iter().any(|k| m.contains(k))
+}
+
+fn wants_new_chat(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    const KEYS: &[&str] = &[
+        "new chat",
+        "start over",
+        "different project",
+        "ignore the last images",
+        "ignore the last image",
+        "fresh chat",
+        "new session",
+    ];
+    KEYS.iter().any(|k| m.contains(k))
+}
+
+fn said_instead_or_new_image(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("instead") || m.contains("new image") || m.contains("from scratch")
+}
+
+fn said_keep_this_chat(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("keep this chat") || m.contains("same chat")
+}
+
+fn destination_of(message: &str) -> Option<&'static str> {
+    let m = format!(" {} ", message.to_ascii_lowercase());
+    if m.contains(" storyboard ") || m.contains(" panels ") {
+        Some("series")
+    } else if m.contains(" logo ") || m.contains(" wordmark ") {
+        Some("logo")
+    } else if m.contains(" gif ") {
+        Some("gif")
+    } else if m.contains(" video ") || m.contains(" clip ") {
+        Some("video")
+    } else if m.contains(" icon ") {
+        Some("icon")
+    } else {
+        None
+    }
+}
+
+fn destination_changed(message: &str, modality: &str) -> bool {
+    let Some(dest) = destination_of(message) else {
+        return false;
+    };
+    let current = modality.trim().to_ascii_lowercase();
+    match dest {
+        "series" => current != "series",
+        "gif" => current != "gif",
+        "video" => current != "video",
+        "logo" | "icon" => current == "video" || current == "gif",
+        _ => false,
+    }
+}
+
+fn correction_replaces_subject(message: &str, current: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    let marker = m.contains(", no,")
+        || m.contains(" no, a ")
+        || m.contains(" no, an ")
+        || m.contains("instead");
+    if !marker {
+        return false;
+    }
+    head_noun(message)
+        .map(|n| !subject_overlap(&n, current))
+        .unwrap_or(false)
+}
+
+fn looks_like_pronoun_or_ordinal(message: &str) -> bool {
+    let m = format!(" {} ", message.to_ascii_lowercase());
+    const KEYS: &[&str] = &[
+        " it ",
+        " that ",
+        " this ",
+        " that one ",
+        " this one ",
+        " the second ",
+        " the first ",
+        " image 1 ",
+        " image 2 ",
+        " image 3 ",
+        " image 4 ",
+    ];
+    KEYS.iter().any(|k| m.contains(k))
+}
+
+fn signals_disagree(
+    message: &str,
+    input: &DriftInput<'_>,
+    noun_is_new: bool,
+    current: &str,
+) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let also_new = lower.contains("also") && noun_is_new;
+    let pronoun_and_noun = looks_like_pronoun_or_ordinal(message) && noun_is_new;
+    let pin_old_new_noun = input
+        .pin_names
+        .iter()
+        .any(|p| pin_matches_subject(p, current))
+        && noun_is_new;
+    also_new || pronoun_and_noun || pin_old_new_noun
+}
+
+fn pin_conflicts(pin_names: &[String], current: &str, new_noun: Option<&str>) -> bool {
+    let Some(new_noun) = new_noun else {
+        return false;
+    };
+    pin_names
+        .iter()
+        .any(|p| pin_matches_subject(p, current) && !pin_matches_subject(p, new_noun))
+}
+
+fn pin_matches_subject(pin: &str, subject: &str) -> bool {
+    let p = normalize_token(pin);
+    let s = normalize_token(subject);
+    if p.is_empty() || s.is_empty() {
+        return false;
+    }
+    p.contains(&s) || s.contains(&p)
+}
+
+fn second_new_subject_after_decline(
+    input: &DriftInput<'_>,
+    declined: &str,
+    new_noun: Option<&str>,
+) -> bool {
+    let Some(n) = new_noun else {
+        return false;
+    };
+    !subject_overlap(n, declined) && !subject_blob_contains(declined, input, n)
+}
+
+const STOP: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "then", "than", "into", "onto", "just",
+    "please", "make", "draw", "show", "image", "picture", "still", "photo", "generate", "create",
+    "want", "need", "help", "some", "more", "same", "like", "keep", "only", "change", "new", "now",
+    "also", "instead", "chat", "session", "start", "over", "here", "going", "about", "after",
+    "before", "while", "anyway",
+];
+
+const SLOT_WORDS: &[&str] = &[
+    "lighting",
+    "light",
+    "pose",
+    "crop",
+    "weather",
+    "seed",
+    "style",
+    "framing",
+    "aspect",
+    "mood",
+    "setting",
+    "background",
+    "warmer",
+    "darker",
+    "brighter",
+    "closeup",
+    "close-up",
+    "wide",
+    "portrait",
+    "night",
+    "morning",
+    "evening",
+    "install",
+    "download",
+    "trigger",
+    "weight",
+    "scale",
+    "complaint",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pins() -> Vec<String> {
+        vec!["example-character-pin".into()]
+    }
+
+    fn arts() -> Vec<String> {
+        vec!["example-artifact-1".into()]
+    }
+
+    fn input<'a>(
+        message: &'a str,
+        recent: &'a [String],
+        turns: usize,
+        declined: Option<&'a str>,
+        pin_names: &'a [String],
+        arts: &'a [String],
+        keep: &'a [String],
+    ) -> DriftInput<'a> {
+        DriftInput {
+            message,
+            draft_prompt: "example-red-fox on a mossy log",
+            goal: "example-red-fox still",
+            subject: "example-red-fox",
+            keep_list: keep,
+            recent_user_turns: recent,
+            turn_count: turns,
+            modality: "picture",
+            pin_names,
+            last_artifact_ids: arts,
+            declined_for: declined,
+            series_open: false,
+        }
+    }
+
+    fn recent_same_subject() -> Vec<String> {
+        (0..6)
+            .map(|i| format!("example-red-fox, closer crop {i}"))
+            .collect()
+    }
+
+    #[test]
+    fn lighting_change_is_not_drift() {
+        let recent = recent_same_subject();
+        let pins = pins();
+        let arts = arts();
+        let keep = vec!["example-red-fox".into()];
+        let v = evaluate(&input(
+            "make the light warmer",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        ));
+        assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn long_thread_new_subject_suggests_fork() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec!["example-red-fox".into()];
+        match evaluate(&input(
+            "example-blue-teapot, studio light",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("example-blue-teapot"));
+                assert!(s.current_subject.contains("example-red-fox"));
+                assert!(s
+                    .text
+                    .contains("Start a new chat with your pins and settings"));
+                assert!(s.chips.iter().any(|c| c["id"] == "dismiss"));
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn short_thread_new_subject_stays() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let v = evaluate(&input(
+            "example-blue-teapot, studio light",
+            &recent,
+            4,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        ));
+        assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn explicit_new_chat_suggests_fork() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        match evaluate(&input(
+            "new chat for example-blue-teapot",
+            &recent,
+            3,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn declined_subject_stays_until_a_second_new_subject() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let stay = evaluate(&input(
+            "example-blue-teapot, studio light",
+            &recent,
+            14,
+            Some("example-blue-teapot"),
+            &pins,
+            &arts,
+            &keep,
+        ));
+        assert_eq!(stay, DriftVerdict::Stay);
+        match evaluate(&input(
+            "example-stone-bridge in fog",
+            &recent,
+            14,
+            Some("example-blue-teapot"),
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("example-stone-bridge"));
+            }
+            other => panic!("expected second-subject fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pin_conflict_asks_before_fork() {
+        let recent = recent_same_subject();
+        let pins = pins();
+        let arts = arts();
+        let keep = vec![];
+        // Pin name overlaps the old subject token.
+        let mut named = pins.clone();
+        named[0] = "example-red-fox-pin".into();
+        match evaluate(&input(
+            "example-blue-teapot, studio light",
+            &recent,
+            14,
+            None,
+            &named,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::AskPinConflict { new_subject, .. } => {
+                assert!(new_subject.contains("example-blue-teapot"));
+            }
+            other => panic!("expected pin conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifier_hook_runs_on_also_plus_new_noun() {
+        fn force_stay(_input: &DriftTieInput<'_>) -> DriftTieOutput {
+            DriftTieOutput {
+                intent: "stay".into(),
+                competing_intent: "new-subject".into(),
+                settling_slot: "subject".into(),
+            }
+        }
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let v = evaluate_with(
+            &input(
+                "also example-blue-teapot on the table",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            ),
+            force_stay,
+        );
+        assert_eq!(v, DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn complaint_and_retry_are_not_drift() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        assert_eq!(
+            evaluate(&input(
+                "that's wrong, try again",
+                &recent,
+                14,
+                None,
+                &pins,
+                &arts,
+                &keep,
+            )),
+            DriftVerdict::Stay
+        );
+    }
+
+    #[test]
+    fn overlap_drop_on_unrelated_nouns() {
+        let recent = vec![
+            "example-red-fox moss log morning".into(),
+            "example-red-fox closer crop".into(),
+            "example-red-fox warmer light".into(),
+            "example-red-fox keep pose".into(),
+        ];
+        let score = noun_overlap("example-blue-teapot studio shelf", &recent);
+        assert!(score < OVERLAP_DROP, "overlap {score}");
+    }
+}
