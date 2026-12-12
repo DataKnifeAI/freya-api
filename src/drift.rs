@@ -530,16 +530,20 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
         .any(|token| !is_non_subject_token(token) && !known.iter().any(|known| known == token))
 }
 
+fn render_command(lower: &str) -> bool {
+    let text = lower.trim_start_matches("please ").trim();
+    ["draw ", "generate ", "paint ", "render "]
+        .iter()
+        .any(|verb| text.starts_with(verb))
+}
+
 fn typed_interview_answer(message: &str) -> bool {
     // "Render a teapot" is an explicit render, same as draw/generate/paint.
     // "Outdoor daylight" is not, so it can still answer a pending setting.
     let lower = message.to_ascii_lowercase();
     if wants_new_chat(message)
         || crate::router::direct_media_ask(message) != crate::router::DirectMedia::None
-        || lower.contains("draw ")
-        || lower.contains("generate ")
-        || lower.contains("paint ")
-        || lower.contains("render ")
+        || render_command(&lower)
     {
         return false;
     }
@@ -1847,6 +1851,22 @@ mod tests {
         let mut light = req;
         light.message = "make the mountain cabin light warmer";
         assert_eq!(evaluate(&light), DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn a_paint_factory_can_answer_a_pending_setting() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input("A paint factory", &recent, 14, None, &pins, &arts, &keep);
+        req.pending_topic = Some("setting");
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.message = "Paint the teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
+        }
     }
 
     #[test]
