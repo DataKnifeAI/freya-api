@@ -914,7 +914,16 @@ pub fn classify(message: &str, draft: &GenerateDraft) -> Flow {
     if looks_like_open_media_request(msg) {
         return Flow::Interview;
     }
-    if (draft.has_prior_generate() || draft.has_scene()) && looks_like_delta(msg) {
+    let explicit_render = matches!(
+        router::direct_media_ask(msg),
+        DirectMedia::Picture | DirectMedia::Series | DirectMedia::Gif | DirectMedia::Video
+    );
+    // Explicit draw/generate requests can also contain a delta cue such as "at night".
+    // Those are renders, not interview answers and not iterations of the current scene.
+    if !explicit_render
+        && (draft.has_prior_generate() || draft.has_scene())
+        && looks_like_delta(msg)
+    {
         // Interview answers such as "make it night" stay in the interview while
         // topics are still pending. After a finished image, the same phrasing iterates.
         if draft.status == "interviewing"
@@ -1177,6 +1186,10 @@ pub fn apply_message_with_prior(
             }
             // A readiness patch can drop topics the user never answered.
             restore_wiped_pending(&mut out, prior);
+            // Size completion above runs before this restore, so a restored
+            // size topic still has to be completed from the typed answer.
+            let size_completed =
+                size_completed || complete_pending_size_topic(&mut out, has_size_patch);
             let fresh_after_image = after_finished_image && looks_like_fresh_subject(msg);
             // An empty draft has not started an interview. A patch that fills the
             // prompt and clears pending must not skip topic initialization.
@@ -1251,7 +1264,12 @@ pub fn apply_message_with_prior(
             {
                 let incoming = strip_prompt_label(msg);
                 let interviewing = draft.status == "interviewing" || draft.status == "ready";
+                let explicit_new_render =
+                    interviewing && media_ask_is_render(ask) && !looks_like_open_media_request(msg);
                 if out.prompt.trim().is_empty() {
+                    out.prompt = incoming;
+                } else if explicit_new_render {
+                    // An explicit new render replaces the interview scene instead of appending to it.
                     out.prompt = incoming;
                 } else if interviewing {
                     // Preserve interview / draftPatch assembly; merge short answers.
@@ -1371,8 +1389,28 @@ fn restore_wiped_pending(out: &mut GenerateDraft, prior: &GenerateDraft) {
     if missing.is_empty() {
         return;
     }
-    for key in missing.into_iter().rev() {
-        out.interview.pending.insert(0, key);
+    // A missing sibling is appended so the current first pending topic stays the
+    // answer target. If the patch dropped that target, restore it to the front.
+    let prior_target = prior.interview.pending.iter().find_map(|topic| {
+        let key = normalize_topic_key(topic);
+        if key.is_empty() {
+            None
+        } else {
+            Some(key)
+        }
+    });
+    for key in missing {
+        let target_was_dropped = prior_target.as_deref() == Some(key.as_str())
+            && !out
+                .interview
+                .pending
+                .iter()
+                .any(|pending| normalize_topic_key(pending) == key);
+        if target_was_dropped {
+            out.interview.pending.insert(0, key);
+        } else {
+            out.interview.pending.push(key);
+        }
     }
     if out.status == "ready" {
         out.status = "interviewing".into();
@@ -2400,5 +2438,131 @@ mod tests {
             &ready,
             "just generate the cat"
         ));
+    }
+
+    #[test]
+    fn explicit_render_with_delta_word_is_not_an_interview_answer() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject standing in a quiet room with window light".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(d.has_scene());
+        assert!(looks_like_delta("draw a cat at night"));
+        assert_eq!(classify("draw a cat at night", &d), Flow::Generate);
+        assert_eq!(classify("draw a cat", &d), Flow::Generate);
+        assert_eq!(classify("make it night", &d), Flow::Interview);
+        assert_eq!(
+            classify("Let's make some images of a cat at night", &d),
+            Flow::Interview
+        );
+        let rendered = apply_message(&d, "draw a cat at night", Flow::Generate);
+        let rendered_prompt = rendered.prompt.to_ascii_lowercase();
+        assert!(rendered_prompt.contains("cat"));
+        assert!(!rendered_prompt.contains("example-subject"));
+        assert!(rendered.interview.pending.is_empty());
+        assert_eq!(rendered.status, "ready");
+    }
+
+    #[test]
+    fn restored_size_topic_completes_from_typed_answer() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject standing in a room".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "size".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: prior.prompt.clone(),
+            interview: DraftInterview {
+                pending: vec!["mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = apply_message_with_prior(&patched, &prior, "768 × 1344", Flow::Interview, true);
+        assert_eq!(next.meta.size.as_deref(), Some("768x1344"));
+        assert!(next.interview.answered.iter().any(|topic| topic == "size"));
+        assert!(!next.interview.pending.iter().any(|topic| topic == "size"));
+        assert!(next.interview.pending.iter().any(|topic| topic == "mood"));
+    }
+
+    #[test]
+    fn restored_sibling_does_not_replace_the_current_answer_topic() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into(), "framing".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: prior.prompt.clone(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "framing".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next =
+            apply_message_with_prior(&patched, &prior, "Outdoor daylight", Flow::Interview, true);
+        assert!(next
+            .interview
+            .answered
+            .iter()
+            .any(|topic| topic == "setting"));
+        assert!(!next
+            .interview
+            .pending
+            .iter()
+            .any(|topic| topic == "setting"));
+        assert!(next.interview.pending.iter().any(|topic| topic == "mood"));
+    }
+
+    #[test]
+    fn dropped_answer_target_is_restored_before_its_siblings() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example-subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into(), "framing".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: prior.prompt.clone(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next =
+            apply_message_with_prior(&patched, &prior, "Outdoor daylight", Flow::Interview, true);
+        assert!(next
+            .interview
+            .answered
+            .iter()
+            .any(|topic| topic == "setting"));
+        assert!(!next
+            .interview
+            .pending
+            .iter()
+            .any(|topic| topic == "setting"));
+        assert!(next.interview.pending.iter().any(|topic| topic == "mood"));
+        assert!(!next.interview.answered.iter().any(|topic| topic == "mood"));
     }
 }
