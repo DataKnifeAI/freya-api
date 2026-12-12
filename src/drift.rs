@@ -617,7 +617,7 @@ fn phrase_match(haystack: &str, needle: &str, want_negated: bool) -> bool {
         let idx = from + at;
         let prefix = &haystack[..idx];
         let clause = prefix.rsplit(['.', ';', '!', '?']).next().unwrap_or(prefix);
-        if clause_negated(clause) == want_negated {
+        if chat_phrase_negated(clause) == want_negated {
             return true;
         }
         from = idx + needle.len();
@@ -625,11 +625,37 @@ fn phrase_match(haystack: &str, needle: &str, want_negated: bool) -> bool {
     false
 }
 
-fn clause_negated(clause: &str) -> bool {
+fn chat_phrase_negated(clause: &str) -> bool {
+    // Negation has to govern the chat request. "without a lid in a" is a scene
+    // exclusion, not a refusal to start a new chat.
     const MARKERS: &[&str] = &[
-        "do not ", "don't ", "dont ", "never ", "without ", "not ", "no ", "n't ",
+        "do not start a",
+        "don't start a",
+        "dont start a",
+        "never start a",
+        "do not start",
+        "don't start",
+        "dont start",
+        "never start",
+        "without starting a",
+        "without a",
+        "do not",
+        "don't",
+        "dont",
+        "never",
+        "not a",
+        "not",
+        "no",
     ];
-    MARKERS.iter().any(|marker| clause.contains(marker))
+    let tail = clause.trim_end();
+    MARKERS.iter().any(|marker| {
+        tail == *marker
+            || tail.ends_with(marker)
+                && tail
+                    .as_bytes()
+                    .get(tail.len().saturating_sub(marker.len() + 1))
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+    })
 }
 
 fn said_instead_or_new_image(message: &str) -> bool {
@@ -1529,6 +1555,18 @@ mod tests {
         )) {
             DriftVerdict::SuggestFork(_) => {}
             other => panic!("expected fork, got {other:?}"),
+        }
+        match evaluate(&input(
+            "Draw a teapot without a lid in a new chat",
+            &recent,
+            4,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        )) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork for a scene exclusion, got {other:?}"),
         }
     }
 
