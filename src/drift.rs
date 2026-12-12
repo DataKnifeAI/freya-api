@@ -97,7 +97,10 @@ pub fn default_drift_classifier(input: &DriftTieInput<'_>) -> DriftTieOutput {
             settling_slot: "subject".into(),
         };
     }
-    let pin_hits_old = input.pin_names.iter().any(|p| pin_matches_subject(p, &old));
+    let pin_hits_old = input
+        .pin_names
+        .iter()
+        .any(|p| pin_matches_current_subject(p, &old));
     if pin_hits_old && !new_noun.is_empty() && !subject_overlap(&new_noun, &old) {
         return DriftTieOutput {
             intent: "new-subject".into(),
@@ -501,7 +504,11 @@ fn subject_phrase(message: &str) -> Option<String> {
     let tokens = content_nouns(&message[..cut.min(message.len())]);
     let nouns: Vec<String> = tokens
         .into_iter()
-        .filter(|word| !ADJECTIVES.contains(&word.as_str()) && !is_weather_value(word))
+        .filter(|word| {
+            !ADJECTIVES.contains(&word.as_str())
+                && !is_weather_value(word)
+                && !is_pose_or_action(word)
+        })
         .take(2)
         .collect();
     if nouns.is_empty() {
@@ -524,11 +531,10 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
 }
 
 fn typed_interview_answer(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    if m.contains("draw ")
-        || m.contains("generate ")
-        || m.contains("paint ")
-        || m.contains("new chat")
+    // "Render a teapot" is an explicit render, same as draw/generate/paint.
+    // "Outdoor daylight" is not, so it can still answer a pending setting.
+    if wants_new_chat(message)
+        || crate::router::direct_media_ask(message) != crate::router::DirectMedia::None
     {
         return false;
     }
@@ -842,7 +848,7 @@ fn signals_disagree(
     let pin_old_new_noun = input
         .pin_names
         .iter()
-        .any(|p| pin_matches_subject(p, current))
+        .any(|p| pin_matches_current_subject(p, current))
         && noun_is_new;
     also_new || pronoun_and_noun || pin_old_new_noun
 }
@@ -853,7 +859,19 @@ fn pin_conflicts(pin_names: &[String], current: &str, new_noun: Option<&str>) ->
     };
     pin_names
         .iter()
-        .any(|p| pin_matches_subject(p, current) && !pin_matches_subject(p, new_noun))
+        .any(|p| pin_matches_current_subject(p, current) && !pin_matches_subject(p, new_noun))
+}
+
+/// The displayed subject can be two words (`fox cub`). Pins still match the
+/// head noun they matched before that expansion (`fox-pin`).
+fn pin_matches_current_subject(pin: &str, label: &str) -> bool {
+    if pin_matches_subject(pin, label) {
+        return true;
+    }
+    match head_noun(label) {
+        Some(key) if key.as_str() != label.trim() => pin_matches_subject(pin, &key),
+        _ => false,
+    }
 }
 
 fn pin_parts(raw: &str) -> Vec<String> {
@@ -877,7 +895,39 @@ fn pin_matches_subject(pin: &str, subject: &str) -> bool {
 }
 
 fn is_non_subject_token(noun: &str) -> bool {
-    noun.chars().all(|c| c.is_ascii_digit()) || ADJECTIVES.contains(&noun)
+    noun.chars().all(|c| c.is_ascii_digit())
+        || ADJECTIVES.contains(&noun)
+        || is_pose_or_action(noun)
+}
+
+fn is_pose_or_action(word: &str) -> bool {
+    matches!(
+        word,
+        "running"
+            | "sitting"
+            | "standing"
+            | "walking"
+            | "jumping"
+            | "flying"
+            | "crouching"
+            | "kneeling"
+            | "leaping"
+            | "dancing"
+            | "sleeping"
+            | "lying"
+            | "swimming"
+            | "climbing"
+            | "rearing"
+            | "sprinting"
+            | "jogging"
+            | "perched"
+            | "seated"
+            | "crawling"
+            | "smiling"
+            | "laughing"
+            | "waving"
+            | "posing"
+    )
 }
 
 fn is_non_subject_interview_topic(topic: &str) -> bool {
@@ -933,9 +983,9 @@ fn second_new_subject_after_decline(
 const STOP: &[&str] = &[
     "the", "and", "for", "with", "from", "that", "this", "then", "than", "into", "onto", "just",
     "please", "make", "draw", "show", "image", "picture", "still", "photo", "generate", "create",
-    "video", "clip", "gif", "want", "need", "help", "some", "more", "same", "like", "keep", "only",
-    "change", "new", "now", "also", "instead", "chat", "session", "start", "over", "here", "going",
-    "about", "after", "before", "while", "anyway",
+    "render", "paint", "video", "clip", "gif", "want", "need", "help", "some", "more", "same",
+    "like", "keep", "only", "change", "new", "now", "also", "instead", "chat", "session", "start",
+    "over", "here", "going", "about", "after", "before", "while", "anyway",
 ];
 
 const ADJECTIVES: &[&str] = &[
@@ -1916,5 +1966,84 @@ mod tests {
             )),
             DriftVerdict::Stay
         );
+    }
+
+    #[test]
+    fn expanded_subject_still_matches_the_head_pin() {
+        let recent = recent_same_subject();
+        let arts = arts();
+        let keep = vec![];
+        let pins = vec!["fox-pin".to_string()];
+        let mut req = input("Draw a teapot", &recent, 4, None, &pins, &arts, &keep);
+        req.draft_prompt = "fox cub in the woods";
+        req.goal = "fox cub";
+        req.subject = "fox cub";
+        match evaluate(&req) {
+            DriftVerdict::AskPinConflict {
+                new_subject,
+                current_subject,
+            } => {
+                assert!(new_subject.contains("teapot"), "{new_subject}");
+                assert!(current_subject.contains("cub"), "{current_subject}");
+            }
+            other => panic!("expected pin conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pose_word_does_not_fork_the_same_subject() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut stay = input(
+            "Draw the fox running",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        stay.draft_prompt = "fox on a mossy log";
+        stay.goal = "fox";
+        stay.subject = "fox";
+        assert_eq!(evaluate(&stay), DriftVerdict::Stay);
+        let mut fork = stay;
+        fork.message = "Draw a mountain gorilla";
+        fork.draft_prompt = "mountain cabin in snow";
+        fork.goal = "mountain cabin";
+        fork.subject = "mountain cabin";
+        match evaluate(&fork) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("gorilla"), "{}", s.new_subject);
+                assert!(s.new_subject.contains("mountain"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_render_is_not_a_typed_setting_answer() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input("Render a teapot", &recent, 14, None, &pins, &arts, &keep);
+        req.pending_topic = Some("setting");
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+                assert!(!s.new_subject.contains("render"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        req.message = "Outdoor daylight";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.message = "Render the fox";
+        req.draft_prompt = "fox on a mossy log";
+        req.goal = "fox";
+        req.subject = "fox";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
     }
 }
