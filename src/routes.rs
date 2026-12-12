@@ -4574,7 +4574,14 @@ async fn chat_run(
             format!("{hist_blob}\n\n--- prior tools ---\n{ctx}")
         };
     }
-    let initial_turn = !req.confirm && req.messages.is_empty();
+    let prior_messages = req.messages.iter().any(|m| {
+        let role = m.role.trim();
+        if role.eq_ignore_ascii_case("assistant") {
+            return true;
+        }
+        role.eq_ignore_ascii_case("user") && m.content.trim() != req.message.trim()
+    });
+    let initial_turn = !req.confirm && !prior_messages;
 
     let media_ask = crate::router::direct_media_ask(&req.message);
 

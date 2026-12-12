@@ -541,6 +541,13 @@ fn typed_interview_answer(message: &str) -> bool {
     message.split_whitespace().count() <= 8
 }
 
+fn is_action_word(word: &str) -> bool {
+    matches!(
+        word,
+        "running" | "walking" | "sleeping" | "sitting" | "standing" | "flying" | "jumping"
+    )
+}
+
 fn is_weather_value(word: &str) -> bool {
     matches!(
         word,
@@ -889,9 +896,26 @@ fn pin_matches_subject(pin: &str, subject: &str) -> bool {
     if pin_tokens.is_empty() || subject_tokens.is_empty() {
         return false;
     }
-    pin_tokens
+    if pin_tokens
         .windows(subject_tokens.len())
         .any(|window| window == subject_tokens.as_slice())
+    {
+        return true;
+    }
+    // "fox cub" still matches a fox pin when the pin does not name a different subject.
+    let Some(head) = subject_tokens.first() else {
+        return false;
+    };
+    if !pin_tokens.iter().any(|token| token == head) {
+        return false;
+    }
+    pin_tokens.iter().all(|token| {
+        subject_tokens.iter().any(|subject| subject == token)
+            || matches!(
+                token.as_str(),
+                "pin" | "style" | "lora" | "character" | "the"
+            )
+    })
 }
 
 fn is_non_subject_token(noun: &str) -> bool {
@@ -1267,6 +1291,8 @@ mod tests {
     #[test]
     fn pin_match_requires_a_subject_token() {
         assert!(pin_matches_subject("cat-pin", "cat"));
+        assert!(pin_matches_subject("fox-pin", "fox cub"));
+        assert!(!pin_matches_subject("Snow Fox Style", "snow leopard"));
         assert!(!pin_matches_subject("cathedral-pin", "cat"));
     }
 
