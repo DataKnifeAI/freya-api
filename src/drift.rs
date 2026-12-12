@@ -465,7 +465,15 @@ fn subject_overlap(a: &str, b: &str) -> bool {
 }
 
 fn replacement_noun(message: &str) -> Option<String> {
-    let lower = message.to_ascii_lowercase();
+    let lower = message.to_lowercase();
+    if let Some(idx) = lower.find("subject to ") {
+        let rest = &message[idx + "subject to ".len()..];
+        let rest_lower = rest.to_lowercase();
+        let end = rest_lower.find(" instead").unwrap_or(rest.len());
+        if let Some(noun) = subject_phrase(&rest[..end.min(rest.len())]) {
+            return Some(noun);
+        }
+    }
     let idx = lower
         .find(", no,")
         .map(|i| i + 5)
@@ -1194,6 +1202,7 @@ const STOP: &[&str] = &[
     "paint",
     "sketch",
     "illustrate",
+    "illustration",
     "video",
     "clip",
     "gif",
@@ -2624,6 +2633,58 @@ mod tests {
             )),
             DriftVerdict::Stay
         );
+        let mut cabin = input(
+            "Draw a mountain cabin with a chimney",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        cabin.draft_prompt = "mountain cabin";
+        cabin.goal = "mountain cabin";
+        cabin.subject = "mountain cabin";
+        assert_eq!(evaluate(&cabin), DriftVerdict::Stay);
+        let mut sketch_same = input(
+            "Please sketch the fox",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        sketch_same.pending_topic = Some("setting");
+        sketch_same.draft_prompt = "fox";
+        sketch_same.goal = "fox";
+        sketch_same.subject = "fox";
+        assert_eq!(evaluate(&sketch_same), DriftVerdict::Stay);
+        sketch_same.message = "Please sketch the teapot";
+        match evaluate(&sketch_same) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+                assert!(!s.new_subject.contains("sketch"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        let mut change = input(
+            "Change the subject to a teapot instead of the fox",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        change.pending_topic = Some("setting");
+        change.draft_prompt = "fox";
+        change.goal = "fox";
+        change.subject = "fox";
+        match evaluate(&change) {
+            DriftVerdict::SuggestFork(s) => assert_eq!(s.new_subject, "teapot"),
+            other => panic!("expected fork, got {other:?}"),
+        }
     }
 
     #[test]
