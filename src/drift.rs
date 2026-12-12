@@ -495,6 +495,7 @@ fn subject_noun_for_turn(message: &str) -> Option<String> {
 }
 
 fn subject_phrase(message: &str) -> Option<String> {
+    let message = strip_leading_polite(message);
     let lower = message.to_ascii_lowercase();
     let cut = [" on ", " in ", " at ", " under ", " beside "]
         .iter()
@@ -530,8 +531,32 @@ fn subject_phrase_is_new(phrase: &str, current: &str, input: &DriftInput<'_>) ->
         .any(|token| !is_non_subject_token(token) && !known.iter().any(|known| known == token))
 }
 
-fn render_command(lower: &str) -> bool {
-    let text = lower.trim_start_matches("please ").trim();
+/// Drop a leading courtesy phrase so "could you paint the teapot" is still a command.
+/// "A paint factory" does not start with a render verb, so it stays a setting answer.
+fn strip_leading_polite(message: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "please ",
+        "could you ",
+        "can you ",
+        "would you ",
+        "will you ",
+    ];
+    let mut rest = message.trim_start();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let matched = PREFIXES
+            .iter()
+            .copied()
+            .find(|prefix| lower.starts_with(prefix));
+        let Some(prefix) = matched else {
+            return rest;
+        };
+        rest = rest[prefix.len()..].trim_start();
+    }
+}
+
+fn render_command(message: &str) -> bool {
+    let text = strip_leading_polite(message).to_ascii_lowercase();
     ["draw ", "generate ", "paint ", "render "]
         .iter()
         .any(|verb| text.starts_with(verb))
@@ -1867,6 +1892,45 @@ mod tests {
             DriftVerdict::SuggestFork(_) => {}
             other => panic!("expected fork, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn polite_render_request_is_not_a_typed_setting_answer() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input(
+            "Could you paint the teapot",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        req.pending_topic = Some("setting");
+        req.draft_prompt = "fox on a mossy log";
+        req.goal = "fox";
+        req.subject = "fox";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+                assert!(!s.new_subject.contains("could"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        req.message = "Could you please paint the teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains("teapot"), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
+        req.message = "A paint factory";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.message = "Could you paint the fox";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
     }
 
     #[test]
