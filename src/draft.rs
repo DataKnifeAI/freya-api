@@ -1110,6 +1110,19 @@ pub fn apply_message_with(
     flow: Flow,
     advance_pending: bool,
 ) -> GenerateDraft {
+    apply_message_with_prior(draft, draft, message, flow, advance_pending)
+}
+
+/// Like [`apply_message_with`], but `prior` is the draft from before a model
+/// `draftPatch` was merged into `draft`. Fresh-image resets use `prior`.
+/// Interview answers still use the merged `draft`.
+pub fn apply_message_with_prior(
+    draft: &GenerateDraft,
+    prior: &GenerateDraft,
+    message: &str,
+    flow: Flow,
+    advance_pending: bool,
+) -> GenerateDraft {
     let mut out = draft.clone();
     let msg = message.trim();
     if msg.is_empty() {
@@ -1147,9 +1160,11 @@ pub fn apply_message_with(
             // After a finished image, only a genuine new subject / “help me make …”
             // ask replaces the assembled scene. Guidance, pin/install tool turns,
             // and bare acks leave it alone.
-            let after_finished_image = draft.has_last_artifact()
-                && draft.status != "interviewing"
-                && draft.status != "ready";
+            // Use the pre-patch draft: a model patch that sets status to
+            // "interviewing" must not hide a finished image.
+            let after_finished_image = prior.has_last_artifact()
+                && prior.status != "interviewing"
+                && prior.status != "ready";
             let tool_or_guidance =
                 router::message_is_chat_not_media(msg) || looks_like_asset_tool_intent(msg);
             if after_finished_image && (is_ready_confirm(msg) || tool_or_guidance) {
@@ -1160,14 +1175,27 @@ pub fn apply_message_with(
                 out.status = "interviewing".into();
                 return out;
             }
+            // A readiness patch can drop topics the user never answered.
+            restore_wiped_pending(&mut out, prior);
             let fresh_after_image = after_finished_image && looks_like_fresh_subject(msg);
-            if fresh_after_image || out.prompt.trim().is_empty() {
+            // An empty draft has not started an interview. A patch that fills the
+            // prompt and clears pending must not skip topic initialization.
+            let prior_unstarted = prior.prompt.trim().is_empty()
+                && prior.interview.pending.is_empty()
+                && prior.interview.answered.is_empty();
+            let start_fresh_interview = prior_unstarted
+                && !tool_or_guidance
+                && !is_ready_confirm(msg)
+                && !wants_generate_anyway(msg);
+            if fresh_after_image || out.prompt.trim().is_empty() || start_fresh_interview {
                 // Empty draft + pin intent: leave prompt empty (tool turn, not a subject).
                 if looks_like_asset_tool_intent(msg) && !fresh_after_image {
                     out.status = "interviewing".into();
                     return out;
                 }
-                out.prompt = msg.to_string();
+                if fresh_after_image || out.prompt.trim().is_empty() {
+                    out.prompt = msg.to_string();
+                }
                 out.interview.pending = default_pending_topics(msg);
                 out.interview.answered.clear();
                 out.last_artifact_id = None;
@@ -1279,6 +1307,76 @@ pub fn apply_message_with(
         }
     }
     out
+}
+
+/// True when an open or help-me request still has a default topic the user has
+/// not answered. Auto/YOLO must not generate over that gap.
+pub fn open_request_awaiting_answers(draft: &GenerateDraft, message: &str) -> bool {
+    if wants_generate_anyway(message) || is_ready_confirm(message) {
+        return false;
+    }
+    let lower = message.trim().to_ascii_lowercase();
+    let starts_open = looks_like_open_media_request(message)
+        || lower.starts_with("help me ")
+        || lower.starts_with("help us ")
+        || lower.starts_with("i want help")
+        || lower.starts_with("can you help");
+    if !starts_open {
+        return false;
+    }
+    default_pending_topics(message)
+        .iter()
+        .any(|topic| !topic_already_answered(draft, topic))
+}
+
+/// Re-open default topics when a patch left an open request with nothing pending.
+pub fn ensure_open_interview_topics(draft: &mut GenerateDraft, message: &str) {
+    if !open_request_awaiting_answers(draft, message) {
+        return;
+    }
+    if draft.interview.pending.is_empty() {
+        draft.interview.pending = default_pending_topics(message)
+            .into_iter()
+            .filter(|topic| !topic_already_answered(draft, topic))
+            .collect();
+    }
+    if !draft.interview.pending.is_empty() && draft.status == "ready" {
+        draft.status = "interviewing".into();
+    }
+}
+
+/// Put pending topics back when a patch removed them without recording an answer.
+fn restore_wiped_pending(out: &mut GenerateDraft, prior: &GenerateDraft) {
+    let missing: Vec<String> = prior
+        .interview
+        .pending
+        .iter()
+        .filter_map(|topic| {
+            let key = normalize_topic_key(topic);
+            if key.is_empty() {
+                return None;
+            }
+            let still_pending = out
+                .interview
+                .pending
+                .iter()
+                .any(|pending| normalize_topic_key(pending) == key);
+            if still_pending || topic_already_answered(out, &key) {
+                None
+            } else {
+                Some(key)
+            }
+        })
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    for key in missing.into_iter().rev() {
+        out.interview.pending.insert(0, key);
+    }
+    if out.status == "ready" {
+        out.status = "interviewing".into();
+    }
 }
 
 /// Gate used by `/v1/chat`: bare ack after a finished image must not re-render.
@@ -2160,5 +2258,147 @@ mod tests {
             prompt_for_generate(&d, "I don't see the LoRA being used"),
             "assembled example scene with warm lamp light"
         );
+    }
+
+    #[test]
+    fn fresh_request_uses_pre_patch_finished_image() {
+        let prior = GenerateDraft {
+            prompt: "a pixel slime in a forest".into(),
+            last_artifact_id: Some("example-artifact".into()),
+            status: "idle".into(),
+            interview: DraftInterview {
+                answered: vec!["subject".into(), "setting".into()],
+                pending: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let msg = "Let's make some images of example-subject running in a race";
+        let patched = merge_patch(
+            &prior,
+            &json!({
+                "status": "interviewing",
+                "prompt": format!("{}, {msg}", prior.prompt),
+                "interview": { "pending": [], "answered": ["subject", "setting"] }
+            }),
+        );
+        assert!(patched.last_artifact_id.is_some());
+        let next = apply_message_with_prior(&patched, &prior, msg, Flow::Interview, true);
+        assert_eq!(next.prompt, msg);
+        assert_eq!(next.status, "interviewing");
+        assert!(next.last_artifact_id.is_none());
+        assert!(next.interview.answered.is_empty());
+        assert!(!next.interview.pending.is_empty());
+        assert!(!next.is_auto_continue_ready());
+    }
+
+    #[test]
+    fn ordinary_answer_keeps_patched_interview() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "example subject standing outdoors".into(),
+            interview: DraftInterview {
+                pending: vec!["mood".into(), "framing".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = merge_patch(
+            &prior,
+            &json!({
+                "status": "interviewing",
+                "interview": {
+                    "answered": ["subject", "mood"],
+                    "pending": ["framing"]
+                }
+            }),
+        );
+        let next =
+            apply_message_with_prior(&patched, &prior, "Calm and soft", Flow::Interview, false);
+        assert!(next.interview.answered.iter().any(|t| t == "mood"));
+        assert!(next.interview.pending.iter().any(|t| t == "framing"));
+        assert!(next.prompt.to_ascii_lowercase().contains("calm"));
+        assert_ne!(next.prompt, "Calm and soft");
+        assert!(!next.is_auto_continue_ready());
+    }
+
+    #[test]
+    fn open_request_patch_cannot_skip_topics() {
+        let prior = GenerateDraft::default();
+        let msg = "Let's make some images of a cat in a room";
+        let patched = merge_patch(
+            &prior,
+            &json!({
+                "prompt": "a cat in a room, soft window light, detailed fur",
+                "status": "ready",
+                "interview": { "pending": [], "answered": [] }
+            }),
+        );
+        assert!(patched.is_auto_continue_ready());
+        let next = apply_message_with_prior(&patched, &prior, msg, Flow::Interview, true);
+        assert!(!next.interview.pending.is_empty());
+        assert_eq!(next.status, "interviewing");
+        assert!(next.last_artifact_id.is_none());
+        assert!(open_request_awaiting_answers(&next, msg));
+        assert!(!next.is_auto_continue_ready());
+        assert!(next.prompt.to_ascii_lowercase().contains("cat"));
+    }
+
+    #[test]
+    fn readiness_patch_cannot_drop_unanswered_topics() {
+        let prior = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "Let's make some images of example-subject running in a race".into(),
+            interview: DraftInterview {
+                pending: vec!["setting".into(), "mood".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let patched = merge_patch(
+            &prior,
+            &json!({
+                "status": "ready",
+                "prompt": "example-subject running in a race, night track, dramatic lighting",
+                "interview": { "pending": [], "answered": [] }
+            }),
+        );
+        let next =
+            apply_message_with_prior(&patched, &prior, "make it night", Flow::Interview, true);
+        assert!(
+            next.interview.pending.iter().any(|t| t == "mood")
+                || next.interview.answered.iter().any(|t| t == "mood")
+        );
+        assert!(
+            next.interview.pending.iter().any(|t| t == "setting")
+                || next.interview.answered.iter().any(|t| t == "setting")
+        );
+        assert!(
+            !next.interview.pending.is_empty(),
+            "one answer must not finish both topics"
+        );
+        assert!(!next.is_auto_continue_ready());
+        assert_eq!(next.status, "interviewing");
+    }
+
+    #[test]
+    fn open_request_awaiting_answers_blocks_empty_ready_draft() {
+        let msg = "Let's make some images of a cat in a room";
+        let mut ready = GenerateDraft {
+            status: "ready".into(),
+            prompt: "a cat in a room, soft window light, detailed fur".into(),
+            ..Default::default()
+        };
+        assert!(ready.is_auto_continue_ready());
+        assert!(open_request_awaiting_answers(&ready, msg));
+        ensure_open_interview_topics(&mut ready, msg);
+        assert!(!ready.interview.pending.is_empty());
+        assert_eq!(ready.status, "interviewing");
+        assert!(!ready.is_auto_continue_ready());
+        assert!(!open_request_awaiting_answers(
+            &ready,
+            "just generate the cat"
+        ));
     }
 }
