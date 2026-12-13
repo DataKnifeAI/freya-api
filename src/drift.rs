@@ -155,6 +155,11 @@ pub fn evaluate_with(input: &DriftInput<'_>, classifier: DriftClassifier) -> Dri
         .answered_topic
         .map(str::trim)
         .filter(|topic| !topic.is_empty());
+    // "Do not change the subject to a teapot" is a refusal, not a new scene.
+    // A second sentence can still name one.
+    if !explicit_fork && only_negated_subject_change(message) {
+        return DriftVerdict::Stay;
+    }
     if !explicit_fork
         && answered_topic.is_none()
         && input
@@ -465,21 +470,69 @@ fn subject_overlap(a: &str, b: &str) -> bool {
 }
 
 fn replacement_noun(message: &str) -> Option<String> {
-    let lower = message.to_lowercase();
-    if let Some(idx) = lower.find("subject to ") {
-        let rest = &message[idx + "subject to ".len()..];
-        let rest_lower = rest.to_lowercase();
-        let end = rest_lower.find(" instead").unwrap_or(rest.len());
-        if let Some(noun) = subject_phrase(&rest[..end.min(rest.len())]) {
+    // ASCII lowercasing keeps these indexes on the same bytes as `message`.
+    // Unicode `to_lowercase` expands letters such as İ and the later slice panics.
+    let lower = message.to_ascii_lowercase();
+    // "with" is an attachment boundary in subject phrases. Read the replacement
+    // target before that cut, and skip a negated command.
+    const MARKERS: &[&str] = &[
+        "replace the subject with ",
+        "change the subject with ",
+        "subject to ",
+    ];
+    for marker in MARKERS {
+        if let Some(noun) = noun_after_affirmative_marker(message, &lower, marker) {
             return Some(noun);
         }
     }
     let idx = lower
         .find(", no,")
-        .map(|i| i + 5)
-        .or_else(|| lower.find(" no, a ").map(|i| i + 7))
-        .or_else(|| lower.find(" no, an ").map(|i| i + 8))?;
-    subject_phrase(&message[idx.min(message.len())..])
+        .map(|i| i + ", no,".len())
+        .or_else(|| lower.find(" no, a ").map(|i| i + " no, a ".len()))
+        .or_else(|| lower.find(" no, an ").map(|i| i + " no, an ".len()))?;
+    subject_phrase(slice_from(message, idx)?)
+}
+
+fn noun_after_affirmative_marker(message: &str, lower: &str, marker: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(marker) {
+        let idx = from + at;
+        if replacement_marker_affirmative(lower, idx) {
+            let rest = slice_from(message, idx + marker.len())?;
+            let end = rest
+                .to_ascii_lowercase()
+                .find(" instead")
+                .unwrap_or(rest.len());
+            if let Some(piece) = slice_until(rest, end) {
+                if let Some(noun) = subject_phrase(piece) {
+                    return Some(noun);
+                }
+            }
+        }
+        from = idx + marker.len();
+    }
+    None
+}
+
+/// The verb sits just before "subject to" / "subject with", or the marker
+/// already includes it. Negation has to govern that verb.
+fn replacement_marker_affirmative(lower: &str, marker_at: usize) -> bool {
+    let prefix = &lower[..marker_at];
+    let clause = prefix.rsplit(['.', ';', '!', '?']).next().unwrap_or(prefix);
+    let clause = clause
+        .strip_suffix("change the ")
+        .or_else(|| clause.strip_suffix("replace the "))
+        .unwrap_or(clause);
+    !chat_phrase_negated(clause)
+}
+
+fn slice_from(text: &str, start: usize) -> Option<&str> {
+    (start <= text.len() && text.is_char_boundary(start)).then(|| &text[start..])
+}
+
+fn slice_until(text: &str, end: usize) -> Option<&str> {
+    let end = end.min(text.len());
+    text.is_char_boundary(end).then(|| &text[..end])
 }
 
 fn normalize_token(raw: &str) -> String {
@@ -603,6 +656,7 @@ fn render_command(message: &str) -> bool {
 fn typed_interview_answer(message: &str) -> bool {
     // "Render a teapot" is an explicit render, same as draw/generate/paint.
     // "Change the subject to a teapot" is a replacement, not a setting answer.
+    // "Do not change the subject to a teapot" stays an answer.
     // "Outdoor daylight" and a long setting description still answer the topic.
     let lower = message.to_ascii_lowercase();
     !(wants_new_chat(message)
@@ -1130,8 +1184,23 @@ fn is_non_subject_interview_topic(topic: &str) -> bool {
 }
 
 fn replaces_subject(message: &str) -> bool {
-    let m = message.to_lowercase();
-    m.contains("change the subject") || m.contains("replace the subject")
+    let m = message.to_ascii_lowercase();
+    phrase_match(&m, "change the subject", false) || phrase_match(&m, "replace the subject", false)
+}
+
+/// A single clause that only refuses a subject change. "Change the subject to
+/// a teapot" is affirmative and is not this case.
+fn only_negated_subject_change(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let mentions = lower.contains("change the subject") || lower.contains("replace the subject");
+    if !mentions || replaces_subject(message) || render_command(message) {
+        return false;
+    }
+    lower
+        .split(['.', ';', '!', '?'])
+        .filter(|clause| !clause.trim().is_empty())
+        .count()
+        <= 1
 }
 
 fn crop_only_turn(message: &str) -> bool {
@@ -2755,5 +2824,73 @@ mod tests {
         }
         fox.message = "A quiet garden behind the house with a low stone wall";
         assert_eq!(evaluate(&fox), DriftVerdict::Stay);
+    }
+
+    #[test]
+    fn replacement_offsets_negation_and_with_targets_keep_their_roles() {
+        assert_eq!(
+            replacement_noun("Draw İstanbul; change the subject to 龍"),
+            Some("龍".into())
+        );
+        assert_eq!(
+            replacement_noun("İstanbul, no, a 龍 instead"),
+            Some("龍".into())
+        );
+        assert_eq!(
+            replacement_noun("Do not change the subject to a teapot"),
+            None
+        );
+
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut held = input(
+            "Do not change the subject to a teapot",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        held.pending_topic = Some("setting");
+        held.draft_prompt = "fox";
+        held.goal = "fox";
+        held.subject = "fox";
+        assert_eq!(evaluate(&held), DriftVerdict::Stay);
+        held.pending_topic = None;
+        held.message = "Do not replace the subject with a teapot";
+        assert_eq!(evaluate(&held), DriftVerdict::Stay);
+
+        held.pending_topic = Some("setting");
+        held.message = "Change the subject to a teapot";
+        match evaluate(&held) {
+            DriftVerdict::SuggestFork(s) => assert_eq!(s.new_subject, "teapot"),
+            other => panic!("expected fork, got {other:?}"),
+        }
+        held.message = "Replace the subject with the fox";
+        assert_eq!(evaluate(&held), DriftVerdict::Stay);
+        held.message = "Replace the subject with the teapot";
+        match evaluate(&held) {
+            DriftVerdict::SuggestFork(s) => assert_eq!(s.new_subject, "teapot"),
+            other => panic!("expected fork, got {other:?}"),
+        }
+
+        held.message = "Draw a mountain cabin with a chimney";
+        held.draft_prompt = "mountain cabin";
+        held.goal = "mountain cabin";
+        held.subject = "mountain cabin";
+        held.pending_topic = None;
+        assert_eq!(evaluate(&held), DriftVerdict::Stay);
+
+        held.message = "Draw İstanbul; change the subject to 龍";
+        held.pending_topic = Some("setting");
+        match evaluate(&held) {
+            DriftVerdict::SuggestFork(s) => {
+                assert!(s.new_subject.contains('龍'), "{}", s.new_subject);
+            }
+            other => panic!("expected fork, got {other:?}"),
+        }
     }
 }
