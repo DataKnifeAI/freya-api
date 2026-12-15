@@ -497,7 +497,7 @@ fn noun_after_affirmative_marker(message: &str, lower: &str, marker: &str) -> Op
     let mut from = 0;
     while let Some(at) = lower[from..].find(marker) {
         let idx = from + at;
-        if replacement_marker_affirmative(lower, idx) {
+        if replacement_marker_affirmative(message, lower, idx, marker) {
             let rest = slice_from(message, idx + marker.len())?;
             let end = rest
                 .to_ascii_lowercase()
@@ -514,14 +514,66 @@ fn noun_after_affirmative_marker(message: &str, lower: &str, marker: &str) -> Op
     None
 }
 
+fn quoted_at(text: &str, index: usize) -> bool {
+    let mut quote = None;
+    for (i, ch) in text.char_indices() {
+        if i >= index {
+            break;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\u{201c}' || ch == '\u{201d}' => {
+                quote = Some(if ch == '\u{201c}' { '\u{201d}' } else { ch });
+            }
+            None if ch == '\'' => {
+                let prev = text[..i].chars().rev().next().unwrap_or('\0');
+                if !prev.is_ascii_alphabetic() {
+                    quote = Some(ch);
+                }
+            }
+            None => {}
+        }
+    }
+    quote.is_some()
+}
+
+fn replacement_command_prefix(prefix: &str) -> bool {
+    prefix.ends_with("change the ")
+        || prefix.ends_with("replace the ")
+        || prefix.ends_with("switch the ")
+        || prefix.ends_with("set the ")
+        || prefix.ends_with("change ")
+        || prefix.ends_with("replace ")
+        || prefix.ends_with("switch ")
+        || prefix.ends_with("set ")
+}
+
 /// The verb sits just before "subject to" / "subject with", or the marker
 /// already includes it. Negation has to govern that verb.
-fn replacement_marker_affirmative(lower: &str, marker_at: usize) -> bool {
+fn replacement_marker_affirmative(
+    message: &str,
+    lower: &str,
+    marker_at: usize,
+    marker: &str,
+) -> bool {
+    if quoted_at(message, marker_at) {
+        return false;
+    }
     let prefix = &lower[..marker_at];
     let clause = prefix.rsplit(['.', ';', '!', '?']).next().unwrap_or(prefix);
+    if marker == "subject to " && !replacement_command_prefix(clause) {
+        return false;
+    }
     let clause = clause
         .strip_suffix("change the ")
         .or_else(|| clause.strip_suffix("replace the "))
+        .or_else(|| clause.strip_suffix("switch the "))
+        .or_else(|| clause.strip_suffix("set the "))
+        .or_else(|| clause.strip_suffix("change "))
+        .or_else(|| clause.strip_suffix("replace "))
+        .or_else(|| clause.strip_suffix("switch "))
+        .or_else(|| clause.strip_suffix("set "))
         .unwrap_or(clause);
     !chat_phrase_negated(clause)
 }
@@ -2838,6 +2890,10 @@ mod tests {
         );
         assert_eq!(
             replacement_noun("Do not change the subject to a teapot"),
+            None
+        );
+        assert_eq!(
+            replacement_noun("Draw a fox with a label \"subject to approval\""),
             None
         );
 
