@@ -1381,7 +1381,7 @@ fn infer_chat_plan(message: &str) -> (String, Vec<PlannedAction>) {
             } else {
                 format!("loras/{name}")
             }
-        } else if name.is_empty() {
+        } else if name.is_empty() || unpin {
             String::new()
         } else {
             format!("loras/{}.safetensors", name.replace([' ', '/'], "_"))
@@ -4846,8 +4846,14 @@ pub async fn chat(State(state): State<AppState>, Json(req): Json<ChatRequest>) -
         tx: Some(tx.clone()),
     };
     phase.emit("Thinking");
+    let user = crate::users::CURRENT_USER.try_with(|u| u.clone()).ok();
     tokio::spawn(async move {
-        let line = match chat_run(state, req, phase).await {
+        let run = chat_run(state, req, phase);
+        let result = match user {
+            Some(user) => crate::users::CURRENT_USER.scope(user, run).await,
+            None => run.await,
+        };
+        let line = match result {
             Ok(v) => json!({ "type": "result", "data": v }).to_string(),
             Err(e) => json!({ "type": "error", "error": api_err_msg(e) }).to_string(),
         };
@@ -10780,6 +10786,28 @@ mod route_footer_tests {
             .find(|a| a.action_type == "pin_lora")
             .unwrap();
         assert_eq!(pin.args.get("scale").and_then(|v| v.as_f64()), Some(0.7));
+    }
+
+    #[test]
+    fn infer_chat_plan_name_only_unpin_omits_invented_path() {
+        let (_reply, actions) = infer_chat_plan("unpin Cat");
+        let unpin = actions
+            .iter()
+            .find(|a| a.action_type == "unpin_lora")
+            .expect("unpin_lora");
+        assert_eq!(unpin.args.get("name").and_then(|v| v.as_str()), Some("Cat"));
+        let path = unpin
+            .args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(path.is_empty(), "invented path {path}");
+    }
+
+    #[test]
+    fn series_reuse_without_caller_skips_owned_sidecars() {
+        let owned = sample_meta("owned", Some("ada"), Some(40), "secret prompt");
+        assert!(reusable_for_caller(vec![owned], None).is_none());
     }
 
     #[test]

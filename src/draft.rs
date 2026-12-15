@@ -1173,6 +1173,11 @@ pub fn apply_message_with_prior(
 
     let patch = genmeta::patch_from_message(msg);
     apply_gen_patch(&mut out.meta, &patch);
+    if let Some(n) = counted_variation(msg).filter(|n| *n > 1) {
+        out.meta.series_count = Some(n);
+    } else if matches!(flow, Flow::Generate) || lower.contains("run session") {
+        out.meta.series_count = None;
+    }
     let has_size_patch = patch.size.is_some();
     // Typed size answers (including settings-only "768 × 1344") should complete a
     // pending size/aspect/format interview topic even when the client omits
@@ -1564,6 +1569,7 @@ pub fn mark_generated(
     }
     out.status = "idle".into();
     out.interview.pending.clear();
+    out.meta.series_count = None;
     out
 }
 
@@ -1956,21 +1962,50 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
     }
 }
 
+fn is_count_word(word: &str) -> bool {
+    matches!(
+        word,
+        "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight"
+    ) || (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn variation_token_index(lower: &str) -> Option<usize> {
-    let mut search = 0;
-    while let Some(rel) = lower[search..].find("variation") {
-        let idx = search + rel;
-        let before = lower[..idx].trim();
-        let word = before.split_whitespace().last().unwrap_or("");
-        let counted = matches!(
-            word,
-            "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight"
-        ) || word.chars().all(|c| c.is_ascii_digit()) && !word.is_empty();
-        // A quoted "3 variations" must not hide a later unquoted count.
-        if counted && !quoted_at(lower, idx) {
-            return Some(idx);
+    let mut quote = None;
+    let mut last_word_start = 0;
+    let mut last_word_end = 0;
+    let mut in_word = false;
+    let mut i = 0;
+    while i < lower.len() {
+        let ch = lower[i..].chars().next().unwrap_or('\0');
+        let len = ch.len_utf8();
+        if quote.is_none() && is_quote_mark(lower, i, ch) {
+            quote = Some(ch);
+            in_word = false;
+            i += len;
+            continue;
         }
-        search = idx + "variation".len();
+        if quote == Some(ch) && is_quote_mark(lower, i, ch) {
+            quote = None;
+            in_word = false;
+            i += len;
+            continue;
+        }
+        if quote.is_some() || ch.is_whitespace() {
+            in_word = false;
+            i += len;
+            continue;
+        }
+        if !in_word {
+            in_word = true;
+            if lower[i..].starts_with("variation")
+                && is_count_word(&lower[last_word_start..last_word_end])
+            {
+                return Some(i);
+            }
+            last_word_start = i;
+        }
+        last_word_end = i + len;
+        i += len;
     }
     None
 }
@@ -2517,6 +2552,40 @@ mod tests {
         assert_eq!(args["seriesCount"], 4);
         assert_eq!(args["quantity"], 1);
         assert_eq!(args["goal"], "portrait of example-dog");
+    }
+
+    #[test]
+    fn mark_generated_clears_held_series_count() {
+        let draft = GenerateDraft {
+            prompt: "portrait of example-dog".into(),
+            meta: DraftMeta {
+                series_count: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = mark_generated(&draft, "portrait of example-dog", Some("art-1"));
+        assert_eq!(out.meta.series_count, None);
+    }
+
+    #[test]
+    fn a_new_uncounted_run_session_clears_held_series_count() {
+        let draft = GenerateDraft {
+            prompt: "portrait of example-dog".into(),
+            meta: DraftMeta {
+                series_count: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = apply_message(
+            &draft,
+            "Run session: draw a cat in a forest",
+            Flow::Generate,
+        );
+        assert_eq!(out.meta.series_count, None);
+        let kept = apply_message(&draft, "example-dog instead", Flow::Interview);
+        assert_eq!(kept.meta.series_count, Some(4));
     }
 
     #[test]
