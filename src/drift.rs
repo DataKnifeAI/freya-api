@@ -527,7 +527,7 @@ fn quoted_at(text: &str, index: usize) -> bool {
                 quote = Some(if ch == '\u{201c}' { '\u{201d}' } else { ch });
             }
             None if ch == '\'' => {
-                let prev = text[..i].chars().rev().next().unwrap_or('\0');
+                let prev = text[..i].chars().next_back().unwrap_or('\0');
                 if !prev.is_ascii_alphabetic() {
                     quote = Some(ch);
                 }
