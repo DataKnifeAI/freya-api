@@ -2505,12 +2505,13 @@ async fn execute_chat_action(
                 .trim()
                 .to_string();
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
-            let prompt = args
+            let stamped_prompt = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
-                .trim();
-            if prompt.is_empty() {
+                .trim()
+                .to_string();
+            if stamped_prompt.is_empty() {
                 return json!({
                     "type": ty,
                     "status": "error",
@@ -2519,16 +2520,14 @@ async fn execute_chat_action(
                 });
             }
             let backend_choice = chat_generate_backend(state, pinned, backend).await;
-            let mut req = image_generate_request(
-                settings_prompt.clone(),
+            let req = image_generate_request_stamped(
+                settings_prompt,
                 &args,
                 backend_choice.clone(),
                 resolve_action_image_model(image_model, &backend_choice),
                 style_ref_from_args(&args),
                 pinned.to_vec(),
             );
-            let _ = prompt;
-            req.prompt = settings_prompt;
             match run_generate(state, req).await {
                 Ok(result) => json!({
                     "type": ty,
@@ -7186,6 +7185,27 @@ pub async fn run(
     run_generate(&state, req).await.map(Json)
 }
 
+/// Parse sampler/size from the user prompt; send the trigger-stamped text.
+fn image_generate_request_stamped(
+    settings_prompt: String,
+    args: &Value,
+    backend: String,
+    model: Option<String>,
+    style_ref: Option<String>,
+    loras: Vec<LoraIn>,
+) -> GenerateRequest {
+    let stamped_prompt = args
+        .get("prompt")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(settings_prompt.as_str())
+        .to_string();
+    let mut req = image_generate_request(settings_prompt, args, backend, model, style_ref, loras);
+    req.prompt = stamped_prompt;
+    req
+}
+
 fn image_generate_request(
     prompt: String,
     args: &Value,
@@ -10906,6 +10926,38 @@ mod route_footer_tests {
             run.image_model.as_deref(),
             Some("black-forest-labs/flux.2-klein-4b")
         );
+    }
+
+    #[test]
+    fn generate_image_request_sends_stamped_pin_triggers() {
+        let pin = LoraIn {
+            name: "Example Cat".into(),
+            scale: 0.8,
+            path: Some("loras/example-cat.safetensors".into()),
+            base_model: None,
+            version_id: None,
+            model_id: None,
+            trigger_word: Some("examplecat".into()),
+            subject: Some("cat".into()),
+            kind: Some("character".into()),
+        };
+        let settings_prompt = "draw a cat in a forest";
+        let mut args = json!({ "prompt": settings_prompt });
+        crate::draft::stamp_generate_pins(&mut args, &pin_hints(std::slice::from_ref(&pin)));
+        let req = image_generate_request_stamped(
+            settings_prompt.to_string(),
+            &args,
+            "cloud".into(),
+            None,
+            None,
+            vec![pin],
+        );
+        assert!(
+            req.prompt.contains("examplecat"),
+            "stamped generate prompt should keep pin triggers, got {}",
+            req.prompt
+        );
+        assert_ne!(req.prompt, settings_prompt);
     }
 
     #[test]
