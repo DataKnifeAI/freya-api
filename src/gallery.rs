@@ -17,6 +17,8 @@ pub struct ArtifactLoraMeta {
     pub model_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_word: Option<String>,
 }
 
 fn lora_scale_one() -> f32 {
@@ -134,7 +136,12 @@ impl Gallery {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read(&path).await?;
+            let raw = match fs::read(&path).await {
+                Ok(raw) => raw,
+                // A gallery delete can remove the sidecar between read_dir and read.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
             if let Ok(m) = serde_json::from_slice::<ArtifactMeta>(&raw) {
                 out.push(m);
             }
@@ -145,12 +152,17 @@ impl Gallery {
 
     /// Newest sidecar, preferring one that recorded a seed or sampler.
     pub async fn latest_generation(&self) -> Result<Option<ArtifactMeta>> {
-        let items = self.list().await?;
-        Ok(items
+        Ok(Self::prefer_reusable(self.list().await?))
+    }
+
+    /// Newest item that recorded sampling settings, else the first item.
+    /// `items` must already be newest-first, as [`Gallery::list`] returns them.
+    pub fn prefer_reusable(items: Vec<ArtifactMeta>) -> Option<ArtifactMeta> {
+        items
             .iter()
             .find(|m| m.seed.is_some() || m.sampler.is_some() || m.steps.is_some())
             .cloned()
-            .or_else(|| items.into_iter().next()))
+            .or_else(|| items.into_iter().next())
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<ArtifactMeta>> {
@@ -314,5 +326,54 @@ mod tests {
             content_type_for_bytes(b"not-a-signature", "image/gif"),
             "image/gif"
         );
+    }
+
+    fn sample_meta(id: &str, seed: Option<i64>) -> ArtifactMeta {
+        ArtifactMeta {
+            id: id.into(),
+            prompt: id.into(),
+            worker_prompt: None,
+            enhanced_prompt: None,
+            backend: "local".into(),
+            model: "example".into(),
+            style_ref: None,
+            loras: Vec::new(),
+            lora_pins: Vec::new(),
+            checkpoint: None,
+            enhance_on: None,
+            created_at: id.into(),
+            mime: "image/png".into(),
+            filename: format!("{id}.png"),
+            negative_prompt: None,
+            sampler: None,
+            sampler_applied: None,
+            sampler_note: None,
+            cfg: None,
+            steps: None,
+            clip_skip: None,
+            clip_skip_applied: None,
+            seed,
+            size: None,
+            base_model: None,
+            quantity: None,
+            gen_source: None,
+            owner: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_skips_a_sidecar_removed_during_the_scan() {
+        let root = std::env::temp_dir().join(format!("freya-gallery-{}", Uuid::new_v4()));
+        let gallery = Gallery::open(root.clone()).await.unwrap();
+        let mut meta = sample_meta("kept", Some(3));
+        gallery
+            .save(&[1, 2, 3], "image/png", &mut meta)
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("missing.json"), root.join("gone.json")).unwrap();
+        let items = gallery.list().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, meta.id);
+        let _ = fs::remove_dir_all(&root).await;
     }
 }

@@ -13,6 +13,8 @@ const CARD_KEYS: &[&str] = &[
     "downloadUrl",
     "destPath",
     "triggerWord",
+    "trainedWords",
+    "subject",
     "baseModel",
     "path",
     "versionId",
@@ -158,9 +160,47 @@ pub fn pin_upsert(prefs: &mut StudioPrefs, card: &Value) -> Result<Value, String
 
 pub fn pin_remove(prefs: &mut StudioPrefs, card: &Value) -> bool {
     let before = prefs.pinned_loras.len();
-    prefs
-        .pinned_loras
-        .retain(|c| card_key(c) != card_key(card) && !same_loose(c, card));
+    let query_path = card
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if query_path.is_some() {
+        let key = card_key(card);
+        prefs.pinned_loras.retain(|c| card_key(c) != key);
+        return before != prefs.pinned_loras.len();
+    }
+    let name = card
+        .get("name")
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !name.is_empty() {
+        let name_hits = prefs
+            .pinned_loras
+            .iter()
+            .filter(|stored| {
+                stored
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|stored_name| stored_name.eq_ignore_ascii_case(name))
+            })
+            .count();
+        // A shared display name is not an identity. Remove it only when one pin uses it.
+        if name_hits == 1 {
+            prefs.pinned_loras.retain(|stored| {
+                !stored
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|stored_name| stored_name.eq_ignore_ascii_case(name))
+            });
+            return before != prefs.pinned_loras.len();
+        }
+    }
+    let key = card_key(card);
+    if !key.is_empty() {
+        prefs.pinned_loras.retain(|c| card_key(c) != key);
+    }
     before != prefs.pinned_loras.len()
 }
 
@@ -208,7 +248,7 @@ pub fn sanitize_card(card: &Value, pin: bool) -> Result<Value, String> {
                     out.insert((*key).to_string(), json!(path));
                 }
             }
-            "name" | "modelType" | "kind" | "triggerWord" | "baseModel" => {
+            "name" | "modelType" | "kind" | "triggerWord" | "subject" | "baseModel" => {
                 if let Some(s) = val.as_str() {
                     let s = s.trim();
                     if !s.is_empty() && !looks_secret_text(s) && s.len() <= 240 {
@@ -238,7 +278,34 @@ pub fn sanitize_card(card: &Value, pin: bool) -> Result<Value, String> {
                     }
                 }
             }
+            "trainedWords" => {
+                if let Some(words) = val.as_array() {
+                    let kept: Vec<Value> = words
+                        .iter()
+                        .filter_map(|word| word.as_str())
+                        .map(str::trim)
+                        .filter(|word| {
+                            !word.is_empty() && !looks_secret_text(word) && word.len() <= 240
+                        })
+                        .take(8)
+                        .map(|word| json!(word))
+                        .collect();
+                    if !kept.is_empty() {
+                        out.insert("trainedWords".into(), json!(kept));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    if !out.contains_key("triggerWord") {
+        if let Some(word) = out
+            .get("trainedWords")
+            .and_then(|v| v.as_array())
+            .and_then(|words| words.first())
+            .and_then(|v| v.as_str())
+        {
+            out.insert("triggerWord".into(), json!(word));
         }
     }
     if !out.contains_key("scale") && pin {
@@ -411,6 +478,38 @@ mod tests {
         pin_add(&mut prefs, &lora).unwrap();
         assert!(pin_add(&mut prefs, &ckpt).is_err());
         assert_eq!(prefs.pinned_loras.len(), 1);
+    }
+
+    #[test]
+    fn pin_remove_keeps_the_other_version_with_the_same_name() {
+        let mut prefs = StudioPrefs {
+            pinned_loras: vec![
+                json!({"name": "Cat", "path": "loras/cat-a.safetensors", "modelType": "LORA"}),
+                json!({"name": "Cat", "path": "loras/cat-b.safetensors", "modelType": "LORA"}),
+            ],
+            ..Default::default()
+        };
+        assert!(pin_remove(
+            &mut prefs,
+            &json!({"name": "Cat", "path": "loras/cat-a.safetensors"})
+        ));
+        assert_eq!(prefs.pinned_loras.len(), 1);
+        assert_eq!(prefs.pinned_loras[0]["path"], "loras/cat-b.safetensors");
+        let mut named = StudioPrefs {
+            pinned_loras: vec![
+                json!({"name": "Cat", "path": "loras/cat-a.safetensors"}),
+                json!({"name": "Cat", "path": "loras/cat-b.safetensors"}),
+            ],
+            ..Default::default()
+        };
+        assert!(!pin_remove(&mut named, &json!({"name": "Cat"})));
+        assert_eq!(named.pinned_loras.len(), 2);
+        let mut solo = StudioPrefs {
+            pinned_loras: vec![json!({"name": "Solo", "path": "loras/solo.safetensors"})],
+            ..Default::default()
+        };
+        assert!(pin_remove(&mut solo, &json!({"name": "Solo"})));
+        assert!(solo.pinned_loras.is_empty());
     }
 
     #[test]
