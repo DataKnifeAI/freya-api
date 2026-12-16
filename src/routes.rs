@@ -1596,12 +1596,60 @@ struct ParsedChatPlan {
     questions: Option<serde_json::Value>,
 }
 
+fn looks_like_chat_plan(value: &Value) -> bool {
+    value.is_object()
+        && (value.get("reply").is_some()
+            || value.get("flow").is_some()
+            || value.get("draftPatch").is_some()
+            || value.get("questions").is_some()
+            || value.get("actions").is_some())
+}
+
+fn looks_like_plan_fragment(text: &str) -> bool {
+    text.contains("\"draftPatch\"")
+        || text.contains("\"flow\"")
+        || (text.contains("\"reply\"") && text.contains("\"questions\""))
+}
+
+fn parse_plan_json(text: &str) -> Option<Value> {
+    let stripped = strip_json_fence(text);
+    if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
+        return Some(parsed);
+    }
+    // Converse often prefixes or suffixes the plan JSON with a sentence.
+    // Strict from_str then fails and the whole blob is shown as the reply.
+    // Skip `{` that belong to the leading prose, not the plan object.
+    let mut from = 0;
+    while let Some(rel) = stripped[from..].find('{') {
+        let start = from + rel;
+        let mut de = serde_json::Deserializer::from_str(&stripped[start..]);
+        if let Ok(parsed) = Value::deserialize(&mut de) {
+            if looks_like_chat_plan(&parsed) {
+                return Some(parsed);
+            }
+        }
+        from = start + 1;
+    }
+    None
+}
+
+fn visible_chat_reply(text: &str) -> String {
+    let stripped = strip_json_fence(text);
+    if let Some(start) = stripped.find('{') {
+        let tail = &stripped[start..];
+        if looks_like_plan_fragment(tail) {
+            return stripped[..start].trim().to_string();
+        }
+    }
+    stripped.trim().to_string()
+}
+
 fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(strip_json_fence(text)) {
+    if let Some(parsed) = parse_plan_json(text) {
         let reply = parsed
             .get("reply")
             .and_then(|r| r.as_str())
-            .unwrap_or(text)
+            .unwrap_or("")
             .to_string();
         let mut actions = Vec::new();
         if let Some(arr) = parsed.get("actions").and_then(|a| a.as_array()) {
@@ -1636,13 +1684,15 @@ fn parse_chat_plan(text: &str, fallback_message: &str) -> ParsedChatPlan {
         };
     }
     // Model returned prose — keep it, infer tools from user intent.
+    // Broken plan JSON still must not land in the chat bubble.
     let (fallback_reply, inferred) = infer_chat_plan(fallback_message);
+    let visible = visible_chat_reply(text);
     let (reply, actions) = if inferred.is_empty() {
-        (text.trim().to_string(), vec![])
-    } else if text.trim().is_empty() {
+        (visible, vec![])
+    } else if visible.is_empty() {
         (fallback_reply, inferred)
     } else {
-        (text.trim().to_string(), inferred)
+        (visible, inferred)
     };
     ParsedChatPlan {
         reply,
@@ -10742,6 +10792,263 @@ mod route_footer_tests {
         let qs = crate::draft::normalize_interview_questions(parsed.questions.as_ref());
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0]["choices"][0]["value"], "Outdoor daylight");
+    }
+
+    #[test]
+    fn parse_chat_plan_reads_interview_json_wrapped_in_prose() {
+        // Live converse often emits a sentence, then the plan JSON. Strict
+        // from_str fails, so the bubble shows raw JSON and draftPatch is dropped.
+        let text = r#"I'm ready to create that image of the example runner charging down the backstretch.
+
+{
+  "reply": "Which racing outfit should the example runner be wearing?",
+  "flow": "interview",
+  "draftPatch": {
+    "status": "interviewing",
+    "interview": {
+      "pending": ["outfit"],
+      "notes": "Selected setting: Charging down the backstretch"
+    }
+  },
+  "questions": [{
+    "id": "outfit",
+    "topic": "outfit",
+    "text": "Which racing outfit should the example runner be wearing?",
+    "allowCustom": true,
+    "choices": [
+      { "id": "outfit1", "label": "Racing Outfit 1", "value": "Racing Outfit 1" }
+    ]
+  }],
+  "actions": []
+}
+"#;
+        let parsed = parse_chat_plan(text, "charging down the backstretch");
+        assert_eq!(parsed.reply, "Which racing outfit should the example runner be wearing?");
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+        let pending = parsed
+            .draft_patch
+            .as_ref()
+            .and_then(|p| p.get("interview"))
+            .and_then(|i| i.get("pending"))
+            .and_then(|p| p.as_array())
+            .expect("draftPatch.interview.pending");
+        assert_eq!(pending, &vec![serde_json::json!("outfit")]);
+        let qs = crate::draft::normalize_interview_questions(parsed.questions.as_ref());
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0]["topic"], "outfit");
+        assert!(
+            !parsed.reply.contains("draftPatch"),
+            "raw plan JSON must not leak into the chat reply"
+        );
+    }
+
+    fn example_outfit_plan_json() -> &'static str {
+        r#"{
+  "reply": "Which racing outfit should the example runner be wearing?",
+  "flow": "interview",
+  "draftPatch": {
+    "status": "interviewing",
+    "interview": {
+      "pending": ["outfit"],
+      "notes": "Selected setting: Charging down the backstretch"
+    }
+  },
+  "questions": [{
+    "id": "outfit",
+    "topic": "outfit",
+    "text": "Which racing outfit should the example runner be wearing?",
+    "allowCustom": true,
+    "choices": [
+      { "id": "outfit1", "label": "Racing Outfit 1", "value": "Racing Outfit 1" }
+    ]
+  }],
+  "actions": []
+}"#
+    }
+
+    #[test]
+    fn parse_chat_plan_reads_interview_json_with_trailing_prose() {
+        let text = format!(
+            "{}\n\nLet me know which racing outfit you prefer.",
+            example_outfit_plan_json()
+        );
+        let parsed = parse_chat_plan(&text, "charging down the backstretch");
+        assert_eq!(
+            parsed.reply,
+            "Which racing outfit should the example runner be wearing?"
+        );
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+        assert!(
+            !parsed.reply.contains("draftPatch"),
+            "trailing chatter must not dump the plan JSON"
+        );
+    }
+
+    #[test]
+    fn parse_chat_plan_reads_fenced_interview_json_after_a_sentence() {
+        let text = format!(
+            "I'm ready to create that image of the example runner.\n\n```json\n{}\n```\n",
+            example_outfit_plan_json()
+        );
+        let parsed = parse_chat_plan(&text, "charging down the backstretch");
+        assert_eq!(
+            parsed.reply,
+            "Which racing outfit should the example runner be wearing?"
+        );
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+        let qs = crate::draft::normalize_interview_questions(parsed.questions.as_ref());
+        assert_eq!(qs[0]["topic"], "outfit");
+    }
+
+    #[test]
+    fn parse_chat_plan_missing_reply_does_not_leak_plan() {
+        let text = r#"{
+  "flow": "interview",
+  "draftPatch": { "status": "interviewing", "interview": { "pending": ["outfit"] } },
+  "questions": [{ "id": "outfit", "topic": "outfit", "text": "Which racing outfit?", "choices": [] }],
+  "actions": []
+}"#;
+        let parsed = parse_chat_plan(text, "charging down the backstretch");
+        assert!(!parsed.reply.contains("draftPatch"));
+        assert!(!parsed.reply.contains("\"flow\""));
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+    }
+
+    #[test]
+    fn parse_chat_plan_skips_a_brace_in_leading_prose() {
+        let text = format!(
+            "I'm ready {{to go}}.\n\n{}",
+            example_outfit_plan_json()
+        );
+        let parsed = parse_chat_plan(&text, "charging down the backstretch");
+        assert_eq!(
+            parsed.reply,
+            "Which racing outfit should the example runner be wearing?"
+        );
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+        assert!(!parsed.reply.contains("draftPatch"));
+    }
+
+    #[test]
+    fn parse_chat_plan_unparseable_object_does_not_leak_plan() {
+        let text = r#"I'm ready to create that image of the example runner.
+
+{
+  "reply": "Which racing outfit should the example runner be wearing?",
+  "flow": "interview",
+  "draftPatch": { "status": "interviewing", "interview": { "pending": ["outfit"] } },
+}"#;
+        let parsed = parse_chat_plan(text, "charging down the backstretch");
+        assert!(
+            !parsed.reply.contains("draftPatch"),
+            "broken plan JSON must not land in the chat bubble"
+        );
+        assert!(!parsed.reply.contains("\"flow\""));
+        assert!(parsed.draft_patch.is_none());
+        assert!(parsed.questions.is_none());
+    }
+
+    #[test]
+    fn parse_chat_plan_keeps_braces_inside_the_reply_string() {
+        let text = r#"{
+  "reply": "Which racing outfit {Racing Outfit 1} should the example runner wear?",
+  "flow": "interview",
+  "draftPatch": { "status": "interviewing", "interview": { "pending": ["outfit"] } },
+  "questions": [],
+  "actions": []
+}"#;
+        let parsed = parse_chat_plan(text, "charging down the backstretch");
+        assert_eq!(
+            parsed.reply,
+            "Which racing outfit {Racing Outfit 1} should the example runner wear?"
+        );
+        assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
+    }
+
+    #[test]
+    fn invented_race_moment_patch_to_outfit_advances_first_pending() {
+        use crate::draft::{
+            apply_message_with, fallback_interview_questions, mark_topic_answered, merge_patch,
+            normalize_interview_questions, resolve_interview_questions, DraftInterview, Flow,
+            GenerateDraft,
+        };
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "Let's make some images of the example runner running in a race".into(),
+            interview: DraftInterview {
+                pending: vec!["race-moment".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending_before = base.interview.pending.clone();
+        let mut patched = merge_patch(
+            &base,
+            &json!({
+                "status": "interviewing",
+                "interview": {
+                    "pending": ["outfit"],
+                    "notes": "Selected setting: Charging down the backstretch"
+                }
+            }),
+        );
+        let first_before = pending_before
+            .first()
+            .map(|t| crate::draft::normalize_topic_key(t))
+            .unwrap();
+        let first_pending_dropped = !patched
+            .interview
+            .pending
+            .iter()
+            .any(|p| crate::draft::normalize_topic_key(p) == first_before);
+        assert!(first_pending_dropped);
+        mark_topic_answered(&mut patched, &first_before);
+        let next = apply_message_with(
+            &patched,
+            "Charging down the backstretch",
+            Flow::Interview,
+            false,
+        );
+        assert!(next.interview.answered.iter().any(|t| t == "race-moment"));
+        assert!(
+            next.interview.pending.iter().any(|t| t == "outfit"),
+            "outfit must stay pending after the race-moment answer"
+        );
+        assert!(!next.interview.pending.iter().any(|t| t == "race-moment"));
+        let fallback = fallback_interview_questions(&next, Flow::Interview);
+        assert!(
+            fallback.iter().any(|q| q["topic"] == "outfit"),
+            "outfit chips missing: {fallback:?}"
+        );
+        let raw = json!([{
+            "id": "outfit",
+            "topic": "outfit",
+            "text": "Which racing outfit should the example runner be wearing?",
+            "choices": [{ "id": "outfit1", "label": "Racing Outfit 1", "value": "Racing Outfit 1" }]
+        }]);
+        let qs = resolve_interview_questions(Some(&raw), &next, Flow::Interview, false);
+        assert_eq!(normalize_interview_questions(Some(&json!(qs)))[0]["topic"], "outfit");
+    }
+
+    #[test]
+    fn invented_pending_topic_advances_when_plan_parse_misses() {
+        use crate::draft::{apply_message, looks_like_open_media_request, DraftInterview, Flow, GenerateDraft};
+        let msg = "Charging down the backstretch";
+        assert!(!looks_like_open_media_request(msg));
+        let base = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "Let's make some images of the example runner running in a race".into(),
+            interview: DraftInterview {
+                pending: vec!["race-moment".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = apply_message(&base, msg, Flow::Interview);
+        assert!(next.interview.answered.iter().any(|t| t == "race-moment"));
+        assert!(!next.interview.pending.iter().any(|t| t == "race-moment"));
     }
 
     #[test]
