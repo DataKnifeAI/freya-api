@@ -21,6 +21,9 @@ permissions:
 
 jobs:
   review:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      github.event.issue.pull_request.url != null
     uses: DataKnifeAI/github-workflows/.github/workflows/sayagaki-review.yml@main
     secrets:
       SAYAGAKI_API_TOKEN: ${{ secrets.SAYAGAKI_API_TOKEN }}
