@@ -1210,28 +1210,14 @@ fn is_pose_or_action(word: &str) -> bool {
 }
 
 fn is_non_subject_interview_topic(topic: &str) -> bool {
-    matches!(
-        topic.trim().to_ascii_lowercase().as_str(),
-        "setting"
-            | "scene"
-            | "location"
-            | "mood"
-            | "atmosphere"
-            | "vibe"
-            | "framing"
-            | "shot"
-            | "composition"
-            | "pose"
-            | "stance"
-            | "expression"
-            | "face"
-            | "palette"
-            | "color"
-            | "colours"
-            | "colors"
-            | "size"
-            | "format"
-            | "aspect"
+    let key = topic.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    // Invented ids (outfit, race-moment) are still interview slots, not a new subject.
+    !matches!(
+        key.as_str(),
+        "subject" | "who" | "character" | "pin-conflict" | "subject-choice"
     )
 }
 
@@ -2272,6 +2258,40 @@ mod tests {
         match evaluate(&req) {
             DriftVerdict::SuggestFork(_) => {}
             other => panic!("expected subject answer to fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_invented_topic_answer_stays_while_that_topic_is_pending() {
+        let recent = recent_same_subject();
+        let pins = vec![];
+        let arts = arts();
+        let keep = vec![];
+        let mut req = input(
+            "Charging down the backstretch",
+            &recent,
+            14,
+            None,
+            &pins,
+            &arts,
+            &keep,
+        );
+        req.pending_topic = Some("race-moment");
+        req.draft_prompt = "example runner running in a race";
+        req.goal = "example runner";
+        req.subject = "example runner";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.answered_topic = Some("race-moment");
+        req.pending_topic = Some("outfit");
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.answered_topic = None;
+        req.pending_topic = Some("outfit");
+        req.message = "Racing Outfit 1";
+        assert_eq!(evaluate(&req), DriftVerdict::Stay);
+        req.message = "Draw a teapot";
+        match evaluate(&req) {
+            DriftVerdict::SuggestFork(_) => {}
+            other => panic!("expected fork, got {other:?}"),
         }
     }
 

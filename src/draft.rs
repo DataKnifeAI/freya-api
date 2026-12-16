@@ -3199,6 +3199,52 @@ mod tests {
     }
 
     #[test]
+    fn invented_race_moment_answer_advances_without_treating_it_as_open_media() {
+        let msg = "Charging down the backstretch";
+        assert!(!looks_like_open_media_request(msg));
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            prompt: "Let's make some images of the example runner running in a race".into(),
+            interview: DraftInterview {
+                pending: vec!["race-moment".into(), "outfit".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = apply_message(&d, msg, Flow::Interview);
+        assert!(next.interview.answered.iter().any(|t| t == "race-moment"));
+        assert!(!next.interview.pending.iter().any(|t| t == "race-moment"));
+        assert!(next.interview.pending.iter().any(|t| t == "outfit"));
+        assert!(next.prompt.to_ascii_lowercase().contains("backstretch"));
+    }
+
+    #[test]
+    fn fallback_interview_questions_cover_invented_topics() {
+        let d = GenerateDraft {
+            status: "interviewing".into(),
+            interview: DraftInterview {
+                pending: vec!["outfit".into(), "race-moment".into()],
+                answered: vec!["subject".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let qs = fallback_interview_questions(&d, Flow::Interview);
+        assert!(
+            qs.iter().any(|q| q["topic"] == "outfit"),
+            "outfit chips missing: {qs:?}"
+        );
+        assert!(
+            qs.iter().any(|q| q["topic"] == "race-moment"),
+            "race-moment chips missing: {qs:?}"
+        );
+        for q in &qs {
+            assert_eq!(q["allowCustom"], true);
+        }
+    }
+
+    #[test]
     fn prompt_for_generate_skips_meta_and_tool_chatter() {
         let mut d = GenerateDraft::default();
         assert!(prompt_for_generate(&d, "I don't see the LoRA being used").is_empty());
