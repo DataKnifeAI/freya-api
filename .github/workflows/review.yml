@@ -8,7 +8,6 @@ name: Sayagaki review
 
 on:
   pull_request:
-    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
@@ -31,3 +30,4 @@ jobs:
     with:
       runner: ${{ vars.SAYAGAKI_RUNNER || 'dkai-nprd' }}
       sayagaki_ref: ${{ vars.SAYAGAKI_REF || 'main' }}
+      review_drafts: true
