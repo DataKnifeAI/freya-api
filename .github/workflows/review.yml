@@ -17,6 +17,8 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  checks: read
+  actions: read
 
 jobs:
   review:
@@ -31,3 +33,4 @@ jobs:
       runner: ${{ vars.SAYAGAKI_RUNNER || 'dkai-nprd' }}
       sayagaki_ref: ${{ vars.SAYAGAKI_REF || 'main' }}
       review_drafts: true
+      wait_for: cargo build --release
