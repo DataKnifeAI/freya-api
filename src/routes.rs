@@ -10823,7 +10823,10 @@ mod route_footer_tests {
 }
 "#;
         let parsed = parse_chat_plan(text, "charging down the backstretch");
-        assert_eq!(parsed.reply, "Which racing outfit should the example runner be wearing?");
+        assert_eq!(
+            parsed.reply,
+            "Which racing outfit should the example runner be wearing?"
+        );
         assert_eq!(parsed.flow, Some(crate::draft::Flow::Interview));
         let pending = parsed
             .draft_patch
@@ -10916,10 +10919,7 @@ mod route_footer_tests {
 
     #[test]
     fn parse_chat_plan_skips_a_brace_in_leading_prose() {
-        let text = format!(
-            "I'm ready {{to go}}.\n\n{}",
-            example_outfit_plan_json()
-        );
+        let text = format!("I'm ready {{to go}}.\n\n{}", example_outfit_plan_json());
         let parsed = parse_chat_plan(&text, "charging down the backstretch");
         assert_eq!(
             parsed.reply,
@@ -11028,12 +11028,17 @@ mod route_footer_tests {
             "choices": [{ "id": "outfit1", "label": "Racing Outfit 1", "value": "Racing Outfit 1" }]
         }]);
         let qs = resolve_interview_questions(Some(&raw), &next, Flow::Interview, false);
-        assert_eq!(normalize_interview_questions(Some(&json!(qs)))[0]["topic"], "outfit");
+        assert_eq!(
+            normalize_interview_questions(Some(&json!(qs)))[0]["topic"],
+            "outfit"
+        );
     }
 
     #[test]
     fn invented_pending_topic_advances_when_plan_parse_misses() {
-        use crate::draft::{apply_message, looks_like_open_media_request, DraftInterview, Flow, GenerateDraft};
+        use crate::draft::{
+            apply_message, looks_like_open_media_request, DraftInterview, Flow, GenerateDraft,
+        };
         let msg = "Charging down the backstretch";
         assert!(!looks_like_open_media_request(msg));
         let base = GenerateDraft {
