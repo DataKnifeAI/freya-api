@@ -45,7 +45,11 @@ pub fn allow_set_base_model(
     if pin_lora_in_turn {
         return existing_pin_count == 0;
     }
-    existing_pin_count == 0
+    true
+}
+
+pub fn dropped_follow_up_set_base_note() -> &'static str {
+    "Kept the locked session checkpoint. Follow-up pins do not switch the worker."
 }
 
 fn pin_headline(name: &str) -> String {
@@ -203,6 +207,23 @@ mod tests {
             true,
             "pin the installed example runner"
         ));
+    }
+
+    #[test]
+    fn standalone_set_base_is_allowed_when_pins_exist() {
+        assert!(allow_set_base_model(1, false, "load the pony checkpoint"));
+        assert!(allow_set_base_model(
+            2,
+            false,
+            "change the base to Illustrious"
+        ));
+    }
+
+    #[test]
+    fn dropped_follow_up_set_base_note_is_user_facing() {
+        let note = dropped_follow_up_set_base_note();
+        assert!(note.to_ascii_lowercase().contains("locked"));
+        assert!(note.to_ascii_lowercase().contains("do not switch"));
     }
 
     #[test]

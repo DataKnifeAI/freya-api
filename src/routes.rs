@@ -6489,6 +6489,18 @@ async fn chat_run(
     let pin_lora_in_turn = planned
         .iter()
         .any(|action| action.action_type == "pin_lora");
+    let dropped_set_base: Vec<_> = planned
+        .iter()
+        .filter(|action| {
+            action.action_type == "set_base_model"
+                && !crate::checkpoint::allow_set_base_model(
+                    req.loras.len(),
+                    pin_lora_in_turn,
+                    &req.message,
+                )
+        })
+        .cloned()
+        .collect();
     planned.retain(|action| {
         if action.action_type != "set_base_model" {
             return true;
@@ -6568,6 +6580,28 @@ async fn chat_run(
                 pending_confirmation = true;
             } else {
                 action_results.push(env.exec(&state, a).await);
+            }
+        }
+    }
+
+    if !dropped_set_base.is_empty() {
+        let note = crate::checkpoint::dropped_follow_up_set_base_note();
+        for action in &dropped_set_base {
+            action_results.push(json!({
+                "type": "set_base_model",
+                "status": "skipped",
+                "args": action.args,
+                "result": { "note": note },
+            }));
+        }
+        if !reply
+            .to_ascii_lowercase()
+            .contains("locked session checkpoint")
+        {
+            if reply.is_empty() {
+                reply = note.to_string();
+            } else {
+                reply = format!("{reply}\n\n{note}");
             }
         }
     }
