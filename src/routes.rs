@@ -4319,6 +4319,7 @@ const QUERY_INSTRUCTION: &[&str] = &[
     "why",
     "will",
     "let",
+    "lets",
     "show",
     "give",
     "get",
@@ -5991,10 +5992,15 @@ async fn chat_run(
     }
 
     // First prompt looks up the subject (installed first, then each Civitai type).
+    // Skip when a non-style pin already names that subject (Installed "Pin to use").
     // The fan-out replaces any single search the planner already chose so types are not dropped.
-    let ran_initial_lookup = initial_turn && !hold_for_drift;
+    let pin_hints_now = pin_hints(&req.loras);
+    let lookup_query = subject_query(&req.message);
+    let ran_initial_lookup = initial_turn
+        && !hold_for_drift
+        && !crate::draft::pin_covers_lookup(&pin_hints_now, &lookup_query, &req.message);
     let lookup_searched = ran_initial_lookup
-        && subject_query(&req.message).chars().count() >= 2
+        && lookup_query.chars().count() >= 2
         && state.civitai.read().await.configured();
     let lookup_results = if ran_initial_lookup {
         planned.retain(|a| a.action_type != "search_civitai");
@@ -6003,8 +6009,6 @@ async fn chat_run(
     } else {
         Vec::new()
     };
-
-    let pin_hints_now = pin_hints(&req.loras);
     let resolved_note = draft.interview.notes.clone().unwrap_or_default();
     let current_conflict = if conflict_answered_now {
         crate::draft::pin_subject_conflict(&draft.prompt, &draft.prompt, &pin_hints_now)
@@ -11524,6 +11528,12 @@ mod route_footer_tests {
         assert!(!scene.to_lowercase().contains("emerald"));
         assert!(!scene.to_lowercase().contains("dress"));
         assert!(!scene.to_lowercase().contains("neon"));
+        let lets = subject_query("Let's make some images of the example runner running in a race");
+        assert_ne!(lets.to_ascii_lowercase(), "lets");
+        assert!(
+            lets.to_ascii_lowercase().contains("example runner"),
+            "{lets}"
+        );
     }
 
     #[test]

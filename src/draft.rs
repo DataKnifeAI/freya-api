@@ -1902,21 +1902,105 @@ fn boundary_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+pub fn pin_is_style_or_landscape(pin: &PinHint) -> bool {
+    let kind = pin.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+    let name = pin.name.to_ascii_lowercase();
+    kind.contains("style")
+        || kind.contains("landscape")
+        || name.contains("style")
+        || name.contains("landscape")
+}
+
+/// Catalog title before `(`, `~`, or `|`.
+pub fn pin_headline(name: &str) -> Option<String> {
+    let cut = name
+        .split(['(', '~', '|', '・'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_end_matches(['-', '–', '—', ' ']);
+    let count = cut.chars().count();
+    if !(2..=80).contains(&count) {
+        None
+    } else {
+        Some(cut.to_string())
+    }
+}
+
+fn pin_paren_trigger(name: &str) -> Option<String> {
+    let start = name.find('(')?;
+    let rest = &name[start + 1..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() || inner.chars().count() > 40 {
+        return None;
+    }
+    if inner.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if lower.contains("outfit") || lower.contains("version") || lower.contains("style") {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+pub fn pin_trigger_tokens(pin: &PinHint) -> Vec<String> {
+    let mut listed = Vec::new();
+    if let Some(raw) = pin.trigger_word.as_deref() {
+        for trigger in raw.split(',') {
+            let trigger = trigger.trim();
+            if !trigger.is_empty() {
+                listed.push(trigger.to_string());
+            }
+        }
+    }
+    if !listed.is_empty() {
+        return listed;
+    }
+    if pin_is_style_or_landscape(pin) {
+        return listed;
+    }
+    if let Some(headline) = pin_headline(&pin.name) {
+        listed.push(headline);
+    }
+    if let Some(paren) = pin_paren_trigger(&pin.name) {
+        if !listed.iter().any(|word| word.eq_ignore_ascii_case(&paren)) {
+            listed.push(paren);
+        }
+    }
+    listed
+}
+
+/// Skip first-turn Civitai lookup when a non-style pin already names the subject.
+pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
+    let hay = format!("{query} {message}").to_ascii_lowercase();
+    pins.iter().any(|pin| {
+        if pin_is_style_or_landscape(pin) {
+            return false;
+        }
+        if let Some(headline) = pin_headline(&pin.name) {
+            let headline = headline.to_ascii_lowercase();
+            if headline.len() >= 3 && hay.contains(&headline) {
+                return true;
+            }
+        }
+        pin.subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 3)
+            .is_some_and(|s| hay.contains(&s.to_ascii_lowercase()))
+    })
+}
+
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
     let mut out = prompt.trim().to_string();
     if out.is_empty() {
         return out;
     }
     for pin in pins {
-        let Some(raw) = pin.trigger_word.as_deref() else {
-            continue;
-        };
-        for trigger in raw.split(',') {
-            let trigger = trigger.trim();
-            if trigger.is_empty() {
-                continue;
-            }
-            if phrase_present(&out, trigger) {
+        for trigger in pin_trigger_tokens(pin) {
+            if phrase_present(&out, &trigger) {
                 continue;
             }
             out = format!("{out}, {trigger}");
@@ -2433,6 +2517,65 @@ mod tests {
             subject: subject.map(str::to_string),
             kind: Some(kind.into()),
         }
+    }
+
+    fn nameless_pin(name: &str, kind: &str) -> PinHint {
+        PinHint {
+            name: name.into(),
+            scale: 1.0,
+            path: Some(format!("loras/{name}.safetensors")),
+            trigger_word: None,
+            subject: None,
+            kind: Some(kind.into()),
+        }
+    }
+
+    #[test]
+    fn empty_character_pin_stamps_the_name_headline() {
+        let pins = [nameless_pin(
+            "example runner (テストランナー) ~ Example Series",
+            "LORA",
+        )];
+        let prompt = prompt_with_pin_triggers(
+            "Let's make some images of the example runner running in a race, Outdoor daylight",
+            &pins,
+        );
+        assert!(
+            prompt.to_ascii_lowercase().contains("example runner"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("テストランナー"), "{prompt}");
+    }
+
+    #[test]
+    fn empty_style_pin_does_not_stamp_the_filename() {
+        let pins = [nameless_pin("example-style-lora", "style")];
+        let prompt = prompt_with_pin_triggers("example-blue-teapot", &pins);
+        assert_eq!(prompt, "example-blue-teapot");
+    }
+
+    #[test]
+    fn pin_covers_lookup_when_the_headline_is_in_the_prompt() {
+        let pins = [nameless_pin(
+            "example runner (テストランナー) ~ Example Series",
+            "LORA",
+        )];
+        assert!(pin_covers_lookup(
+            &pins,
+            "lets",
+            "Let's make some images of the example runner running in a race",
+        ));
+        assert!(!pin_covers_lookup(
+            &pins,
+            "lets",
+            "Let's make some images of a cat",
+        ));
+        let style = [nameless_pin("example-style-lora", "style")];
+        assert!(!pin_covers_lookup(
+            &style,
+            "example runner",
+            "Let's make some images of the example runner running in a race",
+        ));
     }
 
     #[test]
