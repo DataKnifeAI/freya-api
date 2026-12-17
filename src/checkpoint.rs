@@ -1,5 +1,7 @@
 //! Session checkpoint lock: first pin may set the worker base; later pins must not.
 
+use serde_json::{json, Value};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointAdviceKind {
     Keep,
@@ -130,6 +132,199 @@ pub fn checkpoint_advice(
         set_base: false,
         switch_family: None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerateFailKind {
+    ClipMissing,
+    InvalidLora,
+    LoraArch,
+    Other,
+}
+
+pub fn classify_generate_error(msg: &str) -> GenerateFailKind {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("cliptextmodel")
+        || (m.contains("text_encoder") && m.contains("from_single_file"))
+        || m.contains("\"code\":\"clip_missing\"")
+        || m.contains("code\": \"clip_missing\"")
+    {
+        return GenerateFailKind::ClipMissing;
+    }
+    if (m.contains("target modules") && m.contains("not found"))
+        || m.contains("\"code\":\"lora_arch\"")
+        || m.contains("code\": \"lora_arch\"")
+    {
+        return GenerateFailKind::LoraArch;
+    }
+    if m.contains("invalid lora checkpoint")
+        || m.contains("\"code\":\"invalid_lora\"")
+        || m.contains("code\": \"invalid_lora\"")
+    {
+        return GenerateFailKind::InvalidLora;
+    }
+    GenerateFailKind::Other
+}
+
+pub fn generate_fail_summary(kind: GenerateFailKind) -> &'static str {
+    match kind {
+        GenerateFailKind::ClipMissing => {
+            "Lock held. This checkpoint is missing CLIP text-encoder weights — not a pin miss. I will not retry this file."
+        }
+        GenerateFailKind::InvalidLora => {
+            "This LoRA does not mix on the locked checkpoint. Keep the lock, or suggest a shared base — I will not retry this mix."
+        }
+        GenerateFailKind::LoraArch => {
+            "This LoRA's layers are not in the loaded base. Stay on the LoRA family, or keep the checkpoint and pin a matching LoRA."
+        }
+        GenerateFailKind::Other => "I couldn't finish that generation.",
+    }
+}
+
+fn pin_family_label(pin: &PinFamily) -> Option<String> {
+    pin.base_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn choice(id: &str, label: String) -> Value {
+    json!({ "id": id, "label": label, "value": label })
+}
+
+pub fn generate_fail_recover_question(
+    kind: GenerateFailKind,
+    pins: &[PinFamily],
+    active_family: &str,
+) -> Option<Value> {
+    if kind == GenerateFailKind::Other {
+        return None;
+    }
+    let active = active_family.trim();
+    let active_label = if active.is_empty() {
+        "the locked checkpoint"
+    } else {
+        active
+    };
+    let pin_family = pins.iter().find_map(pin_family_label);
+    let mismatch = pins.iter().find_map(|pin| {
+        let family = pin_family_label(pin)?;
+        if active.is_empty() {
+            return Some(family);
+        }
+        if crate::base_models::bases_compatible(&family, active) {
+            None
+        } else {
+            Some(family)
+        }
+    });
+    let (text, choices) = match kind {
+        GenerateFailKind::ClipMissing => {
+            let family = pin_family.as_deref().unwrap_or(active_label);
+            (
+                format!(
+                    "Lock held on {active_label}. This checkpoint file is missing CLIP text-encoder weights — not a pin miss. Switch inside the family, or leave the family. Do not retry this file."
+                ),
+                vec![
+                    choice(
+                        "switch-family",
+                        format!("Switch to a {family} checkpoint that loads"),
+                    ),
+                    choice(
+                        "switch-loads",
+                        "Switch to a checkpoint that loads".into(),
+                    ),
+                    choice("keep", format!("Keep {active_label}")),
+                ],
+            )
+        }
+        GenerateFailKind::InvalidLora => {
+            let other = mismatch.as_deref().unwrap_or("the other family");
+            (
+                format!(
+                    "This LoRA does not mix on {active_label}. Keep the lock, suggest a shared checkpoint, or switch if the other subject is alone."
+                ),
+                vec![
+                    choice("keep", format!("Keep {active_label}")),
+                    choice(
+                        "suggest-shared",
+                        "Suggest a shared checkpoint".into(),
+                    ),
+                    choice(
+                        "switch-alone",
+                        format!("Switch to {other} (subject alone)"),
+                    ),
+                ],
+            )
+        }
+        GenerateFailKind::LoraArch => {
+            let family = mismatch
+                .as_deref()
+                .or(pin_family.as_deref())
+                .unwrap_or("the LoRA family");
+            (
+                format!(
+                    "Pinned LoRA layers are not in {active_label}. Stay on the LoRA family, or keep this checkpoint and pin a matching LoRA."
+                ),
+                vec![
+                    choice("switch-family", format!("Switch to {family}")),
+                    choice(
+                        "keep-pin",
+                        format!("Keep {active_label} and pin a matching LoRA"),
+                    ),
+                ],
+            )
+        }
+        GenerateFailKind::Other => return None,
+    };
+    Some(json!({
+        "id": "checkpoint",
+        "topic": "checkpoint",
+        "text": text,
+        "allowCustom": true,
+        "kind": "interview",
+        "choices": choices,
+    }))
+}
+
+/// Classified generate 500s beat confirm-clearing so Generate cannot retry
+/// the same file. Pin-conflict stays as a second question when present.
+pub fn classified_fail_questions(
+    kind: Option<GenerateFailKind>,
+    pins: &[PinFamily],
+    active_family: &str,
+    conflict: Option<Value>,
+) -> Option<Vec<Value>> {
+    let kind = kind?;
+    let mut qs: Vec<Value> = generate_fail_recover_question(kind, pins, active_family)
+        .into_iter()
+        .collect();
+    if qs.is_empty() {
+        return None;
+    }
+    if let Some(question) = conflict {
+        qs.push(question);
+    }
+    Some(qs)
+}
+
+pub fn apply_generate_fail_recover(
+    draft: &mut crate::draft::GenerateDraft,
+    kind: GenerateFailKind,
+) {
+    if kind == GenerateFailKind::Other {
+        return;
+    }
+    if !draft
+        .interview
+        .pending
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("checkpoint"))
+    {
+        draft.interview.pending.push("checkpoint".into());
+    }
+    draft.status = "interviewing".into();
 }
 
 pub fn checkpoint_lock_note(pins: &[PinFamily], active_family: &str, prompt: &str) -> String {
@@ -280,5 +475,106 @@ mod tests {
         );
         assert!(note.contains("do not set_base_model"));
         assert!(note.to_ascii_lowercase().contains("suggest"));
+    }
+
+    #[test]
+    fn clip_missing_is_not_a_lora_mix_fail() {
+        let kind = classify_generate_error(
+            "worker 500: {\"error\":\"generate failed: Failed to load CLIPTextModel. Weights for this component appear to be missing in the checkpoint.\"}",
+        );
+        assert_eq!(kind, GenerateFailKind::ClipMissing);
+    }
+
+    #[test]
+    fn invalid_lora_checkpoint_is_a_mix_fail() {
+        let kind = classify_generate_error(
+            "worker 500: {\"error\":\"generate failed: Invalid LoRA checkpoint.\"}",
+        );
+        assert_eq!(kind, GenerateFailKind::InvalidLora);
+    }
+
+    #[test]
+    fn target_modules_not_found_is_lora_arch() {
+        let kind = classify_generate_error(
+            "worker 500: generate failed: Target modules {'layer2', 'output.proj', 'q.proj'} not found in the base model.",
+        );
+        assert_eq!(kind, GenerateFailKind::LoraArch);
+    }
+
+    #[test]
+    fn clip_recover_chips_switch_not_generate() {
+        let q = generate_fail_recover_question(
+            GenerateFailKind::ClipMissing,
+            &[mechanic()],
+            "Krea 2 Turbo",
+        )
+        .expect("clip recover question");
+        let blob = q.to_string();
+        assert_eq!(q.get("topic").and_then(|t| t.as_str()), Some("checkpoint"));
+        assert!(blob.to_ascii_lowercase().contains("switch"));
+        assert!(!blob.to_ascii_lowercase().contains("generate"));
+        let labels: Vec<String> = q
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.get("label").and_then(|l| l.as_str()).map(str::to_string))
+            .collect();
+        assert!(labels
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("keep")));
+        assert!(labels
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("krea")));
+    }
+
+    #[test]
+    fn mix_recover_chips_keep_or_suggest_shared() {
+        let q = generate_fail_recover_question(
+            GenerateFailKind::InvalidLora,
+            &[runner(), mechanic()],
+            "Illustrious",
+        )
+        .expect("mix recover question");
+        let blob = q.to_string().to_ascii_lowercase();
+        assert!(blob.contains("shared") || blob.contains("suggest"));
+        assert!(blob.contains("keep"));
+        assert!(!blob.contains("generate"));
+    }
+
+    #[test]
+    fn arch_recover_chips_stay_family_or_keep_and_pin() {
+        let q = generate_fail_recover_question(
+            GenerateFailKind::LoraArch,
+            &[mechanic()],
+            "Illustrious",
+        )
+        .expect("arch recover question");
+        let blob = q.to_string().to_ascii_lowercase();
+        assert!(blob.contains("switch") || blob.contains("matching"));
+        assert!(!blob.contains("generate"));
+    }
+
+    #[test]
+    fn classified_fail_beats_confirm_and_keeps_conflict() {
+        let conflict = json!({
+            "id": "subject",
+            "topic": "subject",
+            "text": "Keep the scene subject, or use the pin?",
+        });
+        let qs = classified_fail_questions(
+            Some(GenerateFailKind::ClipMissing),
+            &[mechanic()],
+            "Krea 2 Turbo",
+            Some(conflict),
+        )
+        .expect("recover questions");
+        assert_eq!(
+            qs[0].get("topic").and_then(|t| t.as_str()),
+            Some("checkpoint")
+        );
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[1].get("topic").and_then(|t| t.as_str()), Some("subject"));
+        assert!(classified_fail_questions(None, &[], "Illustrious", None).is_none());
     }
 }

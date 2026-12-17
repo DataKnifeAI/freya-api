@@ -1927,7 +1927,13 @@ fn format_worker_action_summary(ar: &Value) -> Option<String> {
     if status == "error" {
         // Lookup failures stay in the tool disclosure. Do not paste tool names into the reply.
         if matches!(ty, "generate_image" | "generate_video" | "run_session") {
-            return Some("I couldn't finish that generation.".into());
+            let err = ar.get("error").and_then(|e| e.as_str()).unwrap_or("");
+            return Some(
+                crate::checkpoint::generate_fail_summary(
+                    crate::checkpoint::classify_generate_error(err),
+                )
+                .into(),
+            );
         }
         return None;
     }
@@ -6817,8 +6823,48 @@ async fn chat_run(
             "generate_image" | "generate_video" | "run_session"
         )
     });
-    // Interview answer chips for Workspace. Clear when generating / confirming / ready.
-    let questions = if let Some(question) = conflict_question.clone() {
+    let generate_fail = action_results.iter().find_map(|ar| {
+        if ar.get("status").and_then(|s| s.as_str()) != Some("error") {
+            return None;
+        }
+        if !matches!(
+            ar.get("type").and_then(|t| t.as_str()),
+            Some("generate_image" | "generate_video" | "run_session")
+        ) {
+            return None;
+        }
+        let err = ar.get("error").and_then(|e| e.as_str())?;
+        let kind = crate::checkpoint::classify_generate_error(err);
+        if kind == crate::checkpoint::GenerateFailKind::Other {
+            None
+        } else {
+            Some(kind)
+        }
+    });
+    let lock_pins: Vec<_> = req
+        .loras
+        .iter()
+        .map(|lora| crate::checkpoint::PinFamily {
+            name: lora.name.clone(),
+            base_model: lora.base_model.clone(),
+            kind: lora.kind.clone(),
+        })
+        .collect();
+    let fail_questions = crate::checkpoint::classified_fail_questions(
+        generate_fail,
+        &lock_pins,
+        &base_name,
+        conflict_question.clone(),
+    );
+    if let Some(kind) = generate_fail.filter(|_| fail_questions.is_some()) {
+        crate::checkpoint::apply_generate_fail_recover(&mut draft, kind);
+        flow = crate::draft::Flow::Interview;
+    }
+
+    // Interview answer chips for Workspace. Confirm / hold / pin-conflict first.
+    // classified_fail_questions overlays recover (and keeps conflict) so Generate
+    // cannot retry the same file after a classified 500.
+    let mut questions = if let Some(question) = conflict_question.clone() {
         vec![question]
     } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
         Vec::new()
@@ -6830,6 +6876,9 @@ async fn chat_run(
             has_generate_action || !artifacts.is_empty(),
         )
     };
+    if let Some(qs) = fail_questions {
+        questions = qs;
+    }
 
     Ok(json!({
         "reply": reply,
@@ -10814,6 +10863,20 @@ mod route_footer_tests {
         assert!(should_note_subject_lookup(true, false, false));
         assert!(should_note_subject_lookup(false, true, false));
         assert!(should_note_subject_lookup(false, false, true));
+    }
+
+    #[test]
+    fn classified_generate_500_summary_is_not_retry() {
+        let ar = json!({
+            "type": "generate_image",
+            "status": "error",
+            "error": "worker 500: generate failed: Failed to load CLIPTextModel. Weights missing in the checkpoint."
+        });
+        let summary = format_worker_action_summary(&ar).expect("summary");
+        let low = summary.to_ascii_lowercase();
+        assert!(low.contains("clip"));
+        assert!(!low.contains("couldn't finish"));
+        assert!(!summary.to_ascii_lowercase().contains("generate again"));
     }
 
     #[test]
