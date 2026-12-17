@@ -1,6 +1,6 @@
 # freya-api — Harbor publish + semver release + selective Studio apiImage deploy
 #
-# Source: GitHub DataKnifeAI/freya-api → mirror → gitlab.com/dk-raas/dkai/tools/freya-api
+# Source: GitHub DataKnifeAI/freya-api → mirror → gitlab.com/dk-raas/dkai/freya/freya-api
 # Group CI vars (dk-raas/dkai): HARBOR_*, PRD_APPS_KUBECONFIG, FACELESS_CONFIG
 
 stages:

@@ -44,4 +44,4 @@ jobs:
       github.event_name == 'push' && github.ref == 'refs/heads/main'
     secrets: inherit
     with:
-      gitlab_mirror_path: dk-raas/dkai/tools/freya-api
+      gitlab_mirror_path: dk-raas/dkai/freya/freya-api
