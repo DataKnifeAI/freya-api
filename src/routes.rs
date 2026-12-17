@@ -6014,9 +6014,8 @@ async fn chat_run(
     let pin_hints_now = pin_hints(&req.loras);
     let lookup_query = subject_query(&req.message);
     let parsed_turn = crate::draft::parse_turn(&req.message, &pin_hints_now, Some(&draft));
-    let ran_initial_lookup = initial_turn
-        && !hold_for_drift
-        && parsed_turn.lookup == crate::draft::LookupIntent::Search;
+    let ran_initial_lookup =
+        initial_turn && !hold_for_drift && parsed_turn.lookup == crate::draft::LookupIntent::Search;
     let lookup_searched = ran_initial_lookup
         && lookup_query.chars().count() >= 2
         && state.civitai.read().await.configured();
