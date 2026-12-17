@@ -32,6 +32,12 @@ pub fn asks_to_switch_base(message: &str) -> bool {
         || m.contains("set active")
         || m.contains("use checkpoint")
         || m.contains("change checkpoint")
+        || m.contains("change the base")
+        || m.contains("change base")
+        || m.contains("set the base")
+        || m.contains("set base")
+        || m.contains("load checkpoint")
+        || (m.contains("checkpoint") && (m.contains("load ") || m.contains("use ")))
 }
 
 pub fn allow_set_base_model(
@@ -187,7 +193,23 @@ mod tests {
         assert!(asks_to_switch_base(
             "Switch to Krea 2 for example mechanic alone"
         ));
+        assert!(asks_to_switch_base("load the pony checkpoint"));
+        assert!(asks_to_switch_base("change the base to Illustrious"));
         assert!(!asks_to_switch_base("pin the installed example mechanic"));
+    }
+
+    #[test]
+    fn follow_up_pin_with_explicit_checkpoint_phrase_still_switches() {
+        assert!(allow_set_base_model(
+            1,
+            true,
+            "pin example mechanic and load the pony checkpoint"
+        ));
+        assert!(allow_set_base_model(
+            1,
+            true,
+            "pin example mechanic, change the base to Illustrious"
+        ));
     }
 
     #[test]
