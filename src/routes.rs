@@ -6861,11 +6861,10 @@ async fn chat_run(
         flow = crate::draft::Flow::Interview;
     }
 
-    // Interview answer chips for Workspace. Clear when generating / confirming / ready.
-    // Classified generate 500s keep Switch / Keep / SuggestShared — never retry Generate.
-    let questions = if let Some(qs) = fail_questions {
-        qs
-    } else if let Some(question) = conflict_question.clone() {
+    // Interview answer chips for Workspace. Confirm / hold / pin-conflict first.
+    // classified_fail_questions overlays recover (and keeps conflict) so Generate
+    // cannot retry the same file after a classified 500.
+    let mut questions = if let Some(question) = conflict_question.clone() {
         vec![question]
     } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
         Vec::new()
@@ -6877,6 +6876,9 @@ async fn chat_run(
             has_generate_action || !artifacts.is_empty(),
         )
     };
+    if let Some(qs) = fail_questions {
+        questions = qs;
+    }
 
     Ok(json!({
         "reply": reply,
