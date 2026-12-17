@@ -2073,21 +2073,29 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
 }
 
 fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(text[prefix.len()..].trim())
-    } else {
-        None
+    let n = prefix.len();
+    let tb = text.as_bytes();
+    let pb = prefix.as_bytes();
+    if tb.len() < n || !tb[..n].eq_ignore_ascii_case(pb) || !text.is_char_boundary(n) {
+        return None;
     }
+    Some(text[n..].trim())
 }
 
 fn strip_generate_count(text: &str) -> Option<String> {
     let rest = strip_ascii_prefix(text, "generate ")?;
     let mut parts = rest.splitn(2, char::is_whitespace);
     let num = parts.next()?;
-    let after_num = parts.next()?.trim();
+    let after_num = parts.next().unwrap_or("").trim();
     let num_ok = num.parse::<u32>().is_ok() || is_count_word(&num.to_ascii_lowercase());
     if !num_ok {
         return None;
+    }
+    if after_num.is_empty()
+        || after_num.eq_ignore_ascii_case("images")
+        || after_num.eq_ignore_ascii_case("image")
+    {
+        return Some(String::new());
     }
     for prefix in ["images of ", "image of ", "images ", "image "] {
         if let Some(scene) = strip_ascii_prefix(after_num, prefix) {
@@ -2200,7 +2208,8 @@ pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>
     let scene = strip_agent_wrappers(message);
     let skip_lookup = pin_covers_lookup(pins, message, message)
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
-            && pins.iter().any(|p| !pin_is_style_or_landscape(p)));
+            && pins.iter().any(|p| !pin_is_style_or_landscape(p))
+            && same_subject_follow_up(message));
     TurnParse {
         lookup: if skip_lookup {
             LookupIntent::Skip
@@ -2210,6 +2219,16 @@ pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>
         scene,
         quantity: quantity_from_message(message),
     }
+}
+
+fn same_subject_follow_up(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.contains("another one") || lower.contains("another image") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "her" | "him" | "she" | "he" | "they" | "them"))
 }
 
 pub fn generator_prompt(parsed: &TurnParse, pins: &[PinHint]) -> String {
@@ -4111,5 +4130,39 @@ mod tests {
         assert!(!scene.contains("5 images"), "{scene}");
         let stamped = generator_prompt(&parsed, &pins);
         assert!(stamped.contains("examplechar"), "{stamped}");
+    }
+
+    #[test]
+    fn parse_turn_new_subject_still_looks_up_after_a_prior_image() {
+        let pins = vec![example_character_pin()];
+        let prior = GenerateDraft {
+            last_artifact_id: Some("example-artifact".into()),
+            prompt: "example runner running in a race".into(),
+            ..Default::default()
+        };
+        let parsed = parse_turn(
+            "Let's make some images of a different runner in a forest",
+            &pins,
+            Some(&prior),
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn parse_turn_count_only_drops_agent_verbs() {
+        let parsed = parse_turn("generate 5 images", &[], None);
+        assert_eq!(parsed.quantity, Some(4));
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(!scene.contains("generate"), "{scene}");
+        assert!(!scene.contains("5 images"), "{scene}");
+    }
+
+    #[test]
+    fn strip_ascii_prefix_does_not_panic_on_multibyte() {
+        assert_eq!(strip_ascii_prefix("テスト runner", "generate "), None);
+        assert_eq!(
+            strip_ascii_prefix("generate テスト", "generate "),
+            Some("テスト")
+        );
     }
 }
