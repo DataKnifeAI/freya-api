@@ -1872,7 +1872,7 @@ pub fn pin_conflict_open(draft: &GenerateDraft) -> bool {
         && !topic_already_answered(draft, "pin-conflict")
 }
 
-/// Keep the user subject at the head and append trigger words the prompt lacks.
+/// ASCII-case-insensitive, word-boundary match (used for pin triggers and lookup skip).
 fn phrase_present(hay: &str, phrase: &str) -> bool {
     let hay = hay.to_ascii_lowercase();
     let phrase = phrase.to_ascii_lowercase();
@@ -2556,6 +2556,15 @@ mod tests {
         let pins = [nameless_pin("example-style-lora", "style")];
         let prompt = prompt_with_pin_triggers("example-blue-teapot", &pins);
         assert_eq!(prompt, "example-blue-teapot");
+    }
+
+    #[test]
+    fn phrase_present_is_ascii_case_insensitive() {
+        assert!(phrase_present(
+            "Let's make some images of the example runner running in a race",
+            "Example Runner",
+        ));
+        assert!(!phrase_present("category theory", "cat"));
     }
 
     #[test]
