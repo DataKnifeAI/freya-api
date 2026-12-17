@@ -3,6 +3,7 @@
 
 mod auto_matrix;
 mod base_models;
+mod checkpoint;
 mod civitai;
 mod civitai_cache;
 mod config;
