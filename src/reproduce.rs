@@ -309,7 +309,22 @@ pub fn apply_gallery_meta(
                         "scale": l.scale,
                         "versionId": l.version_id.or(asset.version_id),
                         "modelId": l.model_id.or(asset.model_id),
-                        "triggerWord": l.trigger_word,
+                        "triggerWord": l.trigger_word.clone().filter(|s| !s.trim().is_empty()).or_else(|| {
+                            prefs.pinned_loras.iter().find_map(|p| {
+                                let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                                let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let same = (!path.is_empty() && Some(path) == l.path.as_deref())
+                                    || (!name.is_empty() && name.eq_ignore_ascii_case(&l.name));
+                                same.then(|| {
+                                    p.get("triggerWord")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                })
+                                .flatten()
+                            })
+                        }),
                     }))
                 } else {
                     missing_loras.push(l.name.clone());
