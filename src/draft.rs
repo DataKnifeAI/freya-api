@@ -2084,7 +2084,11 @@ fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn strip_generate_count(text: &str) -> Option<String> {
     let rest = strip_ascii_prefix(text, "generate ")?;
-    let mut parts = rest.splitn(2, char::is_whitespace);
+    strip_count_images(rest)
+}
+
+fn strip_count_images(text: &str) -> Option<String> {
+    let mut parts = text.splitn(2, char::is_whitespace);
     let num = parts.next()?;
     let after_num = parts.next().unwrap_or("").trim();
     let num_ok = num.parse::<u32>().is_ok() || is_count_word(&num.to_ascii_lowercase());
@@ -2150,6 +2154,8 @@ pub fn strip_agent_wrappers(message: &str) -> String {
     ];
     loop {
         let next = if let Some(rest) = strip_generate_count(&text) {
+            rest
+        } else if let Some(rest) = strip_count_images(&text) {
             rest
         } else {
             let lower = text.to_ascii_lowercase();
@@ -4155,6 +4161,17 @@ mod tests {
         let scene = parsed.scene.to_ascii_lowercase();
         assert!(!scene.contains("generate"), "{scene}");
         assert!(!scene.contains("5 images"), "{scene}");
+    }
+
+    #[test]
+    fn parse_turn_lets_make_count_drops_from_scene() {
+        let parsed = parse_turn("Let's make 5 images of a runner on the track", &[], None);
+        assert_eq!(parsed.quantity, Some(4));
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(scene.contains("runner"), "{scene}");
+        assert!(scene.contains("track"), "{scene}");
+        assert!(!scene.contains("5 images"), "{scene}");
+        assert!(!scene.contains("let's make"), "{scene}");
     }
 
     #[test]
