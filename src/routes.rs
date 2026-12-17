@@ -6841,26 +6841,30 @@ async fn chat_run(
             Some(kind)
         }
     });
-    if let Some(kind) = generate_fail {
+    let lock_pins: Vec<_> = req
+        .loras
+        .iter()
+        .map(|lora| crate::checkpoint::PinFamily {
+            name: lora.name.clone(),
+            base_model: lora.base_model.clone(),
+            kind: lora.kind.clone(),
+        })
+        .collect();
+    let fail_questions = crate::checkpoint::classified_fail_questions(
+        generate_fail,
+        &lock_pins,
+        &base_name,
+        conflict_question.clone(),
+    );
+    if let Some(kind) = generate_fail.filter(|_| fail_questions.is_some()) {
         crate::checkpoint::apply_generate_fail_recover(&mut draft, kind);
         flow = crate::draft::Flow::Interview;
     }
 
     // Interview answer chips for Workspace. Clear when generating / confirming / ready.
-    // Classified generate 500s keep Switch / Keep / SuggestShared chips — never retry Generate.
-    let questions = if let Some(kind) = generate_fail {
-        let lock_pins: Vec<_> = req
-            .loras
-            .iter()
-            .map(|lora| crate::checkpoint::PinFamily {
-                name: lora.name.clone(),
-                base_model: lora.base_model.clone(),
-                kind: lora.kind.clone(),
-            })
-            .collect();
-        crate::checkpoint::generate_fail_recover_question(kind, &lock_pins, &base_name)
-            .into_iter()
-            .collect()
+    // Classified generate 500s keep Switch / Keep / SuggestShared — never retry Generate.
+    let questions = if let Some(qs) = fail_questions {
+        qs
     } else if let Some(question) = conflict_question.clone() {
         vec![question]
     } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {

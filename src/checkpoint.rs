@@ -288,6 +288,27 @@ pub fn generate_fail_recover_question(
     }))
 }
 
+/// Classified generate 500s beat confirm-clearing so Generate cannot retry
+/// the same file. Pin-conflict stays as a second question when present.
+pub fn classified_fail_questions(
+    kind: Option<GenerateFailKind>,
+    pins: &[PinFamily],
+    active_family: &str,
+    conflict: Option<Value>,
+) -> Option<Vec<Value>> {
+    let kind = kind?;
+    let mut qs: Vec<Value> = generate_fail_recover_question(kind, pins, active_family)
+        .into_iter()
+        .collect();
+    if qs.is_empty() {
+        return None;
+    }
+    if let Some(question) = conflict {
+        qs.push(question);
+    }
+    Some(qs)
+}
+
 pub fn apply_generate_fail_recover(
     draft: &mut crate::draft::GenerateDraft,
     kind: GenerateFailKind,
@@ -532,5 +553,28 @@ mod tests {
         let blob = q.to_string().to_ascii_lowercase();
         assert!(blob.contains("switch") || blob.contains("matching"));
         assert!(!blob.contains("generate"));
+    }
+
+    #[test]
+    fn classified_fail_beats_confirm_and_keeps_conflict() {
+        let conflict = json!({
+            "id": "subject",
+            "topic": "subject",
+            "text": "Keep the scene subject, or use the pin?",
+        });
+        let qs = classified_fail_questions(
+            Some(GenerateFailKind::ClipMissing),
+            &[mechanic()],
+            "Krea 2 Turbo",
+            Some(conflict),
+        )
+        .expect("recover questions");
+        assert_eq!(
+            qs[0].get("topic").and_then(|t| t.as_str()),
+            Some("checkpoint")
+        );
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[1].get("topic").and_then(|t| t.as_str()), Some("subject"));
+        assert!(classified_fail_questions(None, &[], "Illustrious", None).is_none());
     }
 }
