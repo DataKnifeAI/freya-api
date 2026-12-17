@@ -1979,7 +1979,7 @@ pub fn pin_trigger_tokens(pin: &PinHint) -> Vec<String> {
 
 /// Skip first-turn Civitai lookup when a non-style pin already names the subject.
 pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
-    let hay = format!("{query} {message}").to_ascii_lowercase();
+    let hay = format!("{query} {message}");
     pins.iter().any(|pin| {
         if pin_is_style_or_landscape(pin) {
             return false;
@@ -2586,6 +2586,15 @@ mod tests {
             &stylish,
             "stylish girl example",
             "Let's make some images of stylish girl example running",
+        ));
+        let titled = [nameless_pin(
+            "Example Runner (テストランナー) ~ Example Series",
+            "LORA",
+        )];
+        assert!(pin_covers_lookup(
+            &titled,
+            "lets",
+            "Let's make some images of the example runner running in a race",
         ));
         let short_subject = PinHint {
             name: "example feline".into(),
