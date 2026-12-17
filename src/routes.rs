@@ -1191,6 +1191,23 @@ fn hydrate_pin_hints(loras: &mut [LoraIn], session: Option<&Value>) {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
         }
+        if let Some(card_name) = card
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let stem = lora.path.as_deref().and_then(|p| {
+                p.rsplit('/')
+                    .next()
+                    .map(|s| s.trim_end_matches(".safetensors").trim_end_matches(".ckpt"))
+            });
+            if lora.name.trim().is_empty()
+                || stem.is_some_and(|s| s.eq_ignore_ascii_case(lora.name.trim()))
+            {
+                lora.name = card_name.to_string();
+            }
+        }
     }
 }
 
@@ -5996,9 +6013,9 @@ async fn chat_run(
     // The fan-out replaces any single search the planner already chose so types are not dropped.
     let pin_hints_now = pin_hints(&req.loras);
     let lookup_query = subject_query(&req.message);
-    let ran_initial_lookup = initial_turn
-        && !hold_for_drift
-        && !crate::draft::pin_covers_lookup(&pin_hints_now, &lookup_query, &req.message);
+    let parsed_turn = crate::draft::parse_turn(&req.message, &pin_hints_now, Some(&draft));
+    let ran_initial_lookup =
+        initial_turn && !hold_for_drift && parsed_turn.lookup == crate::draft::LookupIntent::Search;
     let lookup_searched = ran_initial_lookup
         && lookup_query.chars().count() >= 2
         && state.civitai.read().await.configured();

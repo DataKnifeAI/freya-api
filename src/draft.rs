@@ -1579,7 +1579,7 @@ pub fn mark_generated(
 pub fn prompt_for_generate(draft: &GenerateDraft, message: &str) -> String {
     let draft_prompt = draft.prompt.trim();
     if !draft_prompt.is_empty() {
-        return draft_prompt.to_string();
+        return strip_agent_wrappers(draft_prompt);
     }
     let msg = message.trim();
     if msg.is_empty() {
@@ -1598,10 +1598,10 @@ pub fn prompt_for_generate(draft: &GenerateDraft, message: &str) -> String {
             && (msg.to_ascii_lowercase().contains("portrait")
                 || msg.to_ascii_lowercase().contains("exact words")))
     {
-        return msg.to_string();
+        return strip_agent_wrappers(msg);
     }
     if ready_syntax(msg) || looks_like_scene_brief(msg) || msg.split_whitespace().count() >= 8 {
-        return msg.to_string();
+        return strip_agent_wrappers(msg);
     }
     String::new()
 }
@@ -1645,6 +1645,21 @@ pub struct PinHint {
     pub trigger_word: Option<String>,
     pub subject: Option<String>,
     pub kind: Option<String>,
+}
+
+/// Whether converse should fan out Civitai lookup this turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupIntent {
+    Skip,
+    Search,
+}
+
+/// One chat line split for the agent vs the prompt generator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnParse {
+    pub lookup: LookupIntent,
+    pub scene: String,
+    pub quantity: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1998,7 +2013,7 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
 }
 
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
-    let mut out = prompt.trim().to_string();
+    let mut out = fill_pin_subject(prompt, pins);
     if out.is_empty() {
         return out;
     }
@@ -2017,11 +2032,18 @@ pub fn pin_list_value(pins: &[PinHint]) -> Value {
     json!(pins
         .iter()
         .map(|pin| {
+            let trigger = pin
+                .trigger_word
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| pin_trigger_tokens(pin).into_iter().next());
             json!({
                 "name": pin.name,
                 "scale": pin.scale,
                 "path": pin.path,
-                "triggerWord": pin.trigger_word,
+                "triggerWord": trigger,
                 "subject": pin.subject,
                 "kind": pin.kind,
             })
@@ -2048,6 +2070,175 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
     if let Some(goal) = obj.get("goal").and_then(|v| v.as_str()).map(str::to_string) {
         obj.insert("goal".into(), json!(prompt_with_pin_triggers(&goal, pins)));
     }
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    let tb = text.as_bytes();
+    let pb = prefix.as_bytes();
+    if tb.len() < n || !tb[..n].eq_ignore_ascii_case(pb) || !text.is_char_boundary(n) {
+        return None;
+    }
+    Some(text[n..].trim())
+}
+
+fn strip_generate_count(text: &str) -> Option<String> {
+    let rest = strip_ascii_prefix(text, "generate ")?;
+    strip_count_images(rest)
+}
+
+fn strip_count_images(text: &str) -> Option<String> {
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let num = parts.next()?;
+    let after_num = parts.next().unwrap_or("").trim();
+    let num_ok = num.parse::<u32>().is_ok() || is_count_word(&num.to_ascii_lowercase());
+    if !num_ok {
+        return None;
+    }
+    if after_num.is_empty()
+        || after_num.eq_ignore_ascii_case("images")
+        || after_num.eq_ignore_ascii_case("image")
+    {
+        return Some(String::new());
+    }
+    for prefix in ["images of ", "image of ", "images ", "image "] {
+        if let Some(scene) = strip_ascii_prefix(after_num, prefix) {
+            return Some(scene.to_string());
+        }
+    }
+    None
+}
+
+fn quantity_from_message(message: &str) -> Option<u32> {
+    let lower = message.to_ascii_lowercase();
+    for key in ["images", "quantity"] {
+        if let Some(idx) = lower.find(key) {
+            if let Some(tok) = lower[..idx].split_whitespace().last() {
+                if let Ok(n) = tok.parse::<u32>() {
+                    return Some(genmeta::clamp_quantity(n));
+                }
+            }
+            if key == "quantity" {
+                if let Some(tok) = lower[idx + key.len()..].split_whitespace().next() {
+                    let tok = tok.trim_matches(|c: char| !c.is_ascii_digit());
+                    if let Ok(n) = tok.parse::<u32>() {
+                        return Some(genmeta::clamp_quantity(n));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Drop converse/chat verbs so the prompt generator sees a scene.
+pub fn strip_agent_wrappers(message: &str) -> String {
+    let mut text = message.trim().to_string();
+    const PREFIXES: &[&str] = &[
+        "let's make some images of ",
+        "lets make some images of ",
+        "let's make some image of ",
+        "lets make some image of ",
+        "let's make an image of ",
+        "lets make an image of ",
+        "let's make a picture of ",
+        "lets make a picture of ",
+        "let's make ",
+        "lets make ",
+        "now generate a ",
+        "now generate ",
+        "generate another image of ",
+        "generate an image of ",
+        "another one of ",
+        "another image of ",
+    ];
+    loop {
+        let next = if let Some(rest) = strip_generate_count(&text) {
+            rest
+        } else if let Some(rest) = strip_count_images(&text) {
+            rest
+        } else {
+            let lower = text.to_ascii_lowercase();
+            PREFIXES
+                .iter()
+                .find_map(|prefix| {
+                    lower
+                        .starts_with(prefix)
+                        .then(|| text[prefix.len()..].trim().to_string())
+                })
+                .unwrap_or_else(|| text.clone())
+        };
+        if next == text {
+            break;
+        }
+        text = next.trim().to_string();
+    }
+    text
+}
+
+fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
+    let trimmed = scene.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(pin) = pins.iter().find(|p| !pin_is_style_or_landscape(p)) else {
+        return trimmed.to_string();
+    };
+    let headline = pin_headline(&pin.name).unwrap_or_default();
+    let subject = pin
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .unwrap_or(headline.as_str());
+    if subject.is_empty() || phrase_present(trimmed, subject) {
+        return trimmed.to_string();
+    }
+    let padded = format!(" {trimmed} ");
+    let lower = padded.to_ascii_lowercase();
+    let pronoun = [" her ", " him ", " she ", " he ", " them "]
+        .iter()
+        .any(|p| lower.contains(p))
+        || trimmed.to_ascii_lowercase().starts_with("her ");
+    if !pronoun {
+        return trimmed.to_string();
+    }
+    if trimmed.to_ascii_lowercase().starts_with("her ") {
+        return format!("{subject} {}", trimmed[4..].trim());
+    }
+    format!("{subject}, {trimmed}")
+}
+
+/// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
+pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
+    let scene = strip_agent_wrappers(message);
+    let skip_lookup = pin_covers_lookup(pins, message, message)
+        || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
+            && pins.iter().any(|p| !pin_is_style_or_landscape(p))
+            && same_subject_follow_up(message));
+    TurnParse {
+        lookup: if skip_lookup {
+            LookupIntent::Skip
+        } else {
+            LookupIntent::Search
+        },
+        scene,
+        quantity: quantity_from_message(message),
+    }
+}
+
+fn same_subject_follow_up(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.contains("another one") || lower.contains("another image") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "her" | "him" | "she" | "he" | "they" | "them"))
+}
+
+pub fn generator_prompt(parsed: &TurnParse, pins: &[PinHint]) -> String {
+    prompt_with_pin_triggers(&parsed.scene, pins)
 }
 
 fn is_count_word(word: &str) -> bool {
@@ -2450,7 +2641,11 @@ pub fn draft_to_generate_args(draft: &GenerateDraft, message: &str) -> (String, 
         if let Some(s) = draft.meta.size.as_deref() {
             obj.insert("size".into(), json!(s));
         }
-        if let Some(n) = draft.meta.quantity {
+        if let Some(n) = draft
+            .meta
+            .quantity
+            .or_else(|| quantity_from_message(message))
+        {
             obj.insert("quantity".into(), json!(n));
         }
         if genmeta::wants_reuse(message) {
@@ -3863,5 +4058,128 @@ mod tests {
             .any(|topic| topic == "setting"));
         assert!(next.interview.pending.iter().any(|topic| topic == "mood"));
         assert!(!next.interview.answered.iter().any(|topic| topic == "mood"));
+    }
+
+    fn example_character_pin() -> PinHint {
+        PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        }
+    }
+
+    #[test]
+    fn parse_turn_opening_skips_lookup_and_strips_agent_verbs() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "Let's make some images of example runner running in a race",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(scene.contains("running in a race"), "{scene}");
+        assert!(!scene.contains("let's make"), "{scene}");
+        assert!(!scene.contains("lets make"), "{scene}");
+        assert!(!scene.contains("some images of"), "{scene}");
+        let stamped = generator_prompt(&parsed, &pins);
+        assert!(stamped.contains("examplechar"), "{stamped}");
+        assert!(stamped.to_ascii_lowercase().contains("running in a race"));
+    }
+
+    #[test]
+    fn parse_turn_follow_up_skips_lookup_and_keeps_pin_trigger() {
+        let pins = vec![example_character_pin()];
+        let prior = GenerateDraft {
+            last_artifact_id: Some("example-artifact".into()),
+            prompt: "example runner running in a race".into(),
+            ..Default::default()
+        };
+        let parsed = parse_turn(
+            "another one of her on the winner podium waving to the crowd",
+            &pins,
+            Some(&prior),
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(scene.contains("winner podium"), "{scene}");
+        assert!(!scene.contains("another one of"), "{scene}");
+        let stamped = generator_prompt(&parsed, &pins);
+        assert!(stamped.contains("examplechar"), "{stamped}");
+        assert!(stamped.to_ascii_lowercase().contains("podium"), "{stamped}");
+        assert!(
+            stamped.to_ascii_lowercase().contains("example runner"),
+            "{stamped}"
+        );
+    }
+
+    #[test]
+    fn parse_turn_quantity_is_meta_not_scene_prose() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "generate 5 images of her on the track in different poses",
+            &pins,
+            Some(&GenerateDraft {
+                last_artifact_id: Some("example-artifact".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        assert_eq!(parsed.quantity, Some(4));
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(scene.contains("track"), "{scene}");
+        assert!(scene.contains("different poses"), "{scene}");
+        assert!(!scene.contains("generate"), "{scene}");
+        assert!(!scene.contains("5 images"), "{scene}");
+        let stamped = generator_prompt(&parsed, &pins);
+        assert!(stamped.contains("examplechar"), "{stamped}");
+    }
+
+    #[test]
+    fn parse_turn_new_subject_still_looks_up_after_a_prior_image() {
+        let pins = vec![example_character_pin()];
+        let prior = GenerateDraft {
+            last_artifact_id: Some("example-artifact".into()),
+            prompt: "example runner running in a race".into(),
+            ..Default::default()
+        };
+        let parsed = parse_turn(
+            "Let's make some images of a different runner in a forest",
+            &pins,
+            Some(&prior),
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn parse_turn_count_only_drops_agent_verbs() {
+        let parsed = parse_turn("generate 5 images", &[], None);
+        assert_eq!(parsed.quantity, Some(4));
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(!scene.contains("generate"), "{scene}");
+        assert!(!scene.contains("5 images"), "{scene}");
+    }
+
+    #[test]
+    fn parse_turn_lets_make_count_drops_from_scene() {
+        let parsed = parse_turn("Let's make 5 images of a runner on the track", &[], None);
+        assert_eq!(parsed.quantity, Some(4));
+        let scene = parsed.scene.to_ascii_lowercase();
+        assert!(scene.contains("runner"), "{scene}");
+        assert!(scene.contains("track"), "{scene}");
+        assert!(!scene.contains("5 images"), "{scene}");
+        assert!(!scene.contains("let's make"), "{scene}");
+    }
+
+    #[test]
+    fn strip_ascii_prefix_does_not_panic_on_multibyte() {
+        assert_eq!(strip_ascii_prefix("テスト runner", "generate "), None);
+        assert_eq!(
+            strip_ascii_prefix("generate テスト", "generate "),
+            Some("テスト")
+        );
     }
 }
