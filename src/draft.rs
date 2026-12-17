@@ -1902,13 +1902,18 @@ fn boundary_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn has_role_token(hay: &str, needle: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t.eq_ignore_ascii_case(needle))
+}
+
 pub fn pin_is_style_or_landscape(pin: &PinHint) -> bool {
-    let kind = pin.kind.as_deref().unwrap_or("").to_ascii_lowercase();
-    let name = pin.name.to_ascii_lowercase();
-    kind.contains("style")
-        || kind.contains("landscape")
-        || name.contains("style")
-        || name.contains("landscape")
+    let kind = pin.kind.as_deref().unwrap_or("");
+    let name = pin.name.as_str();
+    has_role_token(kind, "style")
+        || has_role_token(kind, "landscape")
+        || has_role_token(name, "style")
+        || has_role_token(name, "landscape")
 }
 
 /// Catalog title before `(`, `~`, or `|`.
@@ -1980,16 +1985,15 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
             return false;
         }
         if let Some(headline) = pin_headline(&pin.name) {
-            let headline = headline.to_ascii_lowercase();
-            if headline.len() >= 3 && hay.contains(&headline) {
+            if headline.chars().count() >= 3 && phrase_present(&hay, &headline) {
                 return true;
             }
         }
         pin.subject
             .as_deref()
             .map(str::trim)
-            .filter(|s| s.len() >= 3)
-            .is_some_and(|s| hay.contains(&s.to_ascii_lowercase()))
+            .filter(|s| s.chars().count() >= 3)
+            .is_some_and(|s| phrase_present(&hay, s))
     })
 }
 
@@ -2575,6 +2579,26 @@ mod tests {
             &style,
             "example runner",
             "Let's make some images of the example runner running in a race",
+        ));
+        let stylish = [nameless_pin("stylish girl example", "LORA")];
+        assert!(!pin_is_style_or_landscape(&stylish[0]));
+        assert!(pin_covers_lookup(
+            &stylish,
+            "stylish girl example",
+            "Let's make some images of stylish girl example running",
+        ));
+        let short_subject = PinHint {
+            name: "example feline".into(),
+            scale: 1.0,
+            path: None,
+            trigger_word: None,
+            subject: Some("cat".into()),
+            kind: Some("LORA".into()),
+        };
+        assert!(!pin_covers_lookup(
+            &[short_subject],
+            "category",
+            "Let's look at category theory",
         ));
     }
 
