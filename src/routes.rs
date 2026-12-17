@@ -4826,7 +4826,7 @@ fn note_subject_lookup(
         } else {
             format!("A couple of matches: {} and {}.", names[0], names[1])
         };
-        let pin = " Pin one on the Agent tab to use it. That installs the LoRA if it is not on the worker, then pins it, and installs or selects the matching base checkpoint.";
+        let pin = " Pin one on the Agent tab to use it. That installs the LoRA if it is not on the worker, then pins it. The first pin locks the matching base; later pins stay mixable.";
         if reply.is_empty() {
             format!("{lead}{pin}")
         } else {
@@ -5390,6 +5390,25 @@ async fn chat_run(
                 .collect::<Vec<_>>()
                 .join(", ");
             user_blob = format!("{user_blob}\n\n--- pinned loras ---\n{pinned}");
+            let lock_pins: Vec<_> = req
+                .loras
+                .iter()
+                .map(|lora| crate::checkpoint::PinFamily {
+                    name: lora.name.clone(),
+                    base_model: lora.base_model.clone(),
+                    kind: lora.kind.clone(),
+                })
+                .collect();
+            let active_family = req
+                .session
+                .as_ref()
+                .and_then(|sess| sess.get("activeBaseFamily"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            user_blob = format!(
+                "{user_blob}\n\n--- checkpoint lock ---\n{}",
+                crate::checkpoint::checkpoint_lock_note(&lock_pins, active_family, &req.message)
+            );
         }
         let or = state.openrouter.read().await;
         let parsed = match or
@@ -6466,6 +6485,16 @@ async fn chat_run(
         backend: req.backend.clone(),
         phase: phase.clone(),
     };
+
+    let pin_lora_in_turn = planned
+        .iter()
+        .any(|action| action.action_type == "pin_lora");
+    planned.retain(|action| {
+        if action.action_type != "set_base_model" {
+            return true;
+        }
+        crate::checkpoint::allow_set_base_model(req.loras.len(), pin_lora_in_turn, &req.message)
+    });
 
     let side_effects: Vec<_> = planned
         .iter()
