@@ -193,6 +193,13 @@ fn choice(id: &str, label: String) -> Value {
     json!({ "id": id, "label": label, "value": label })
 }
 
+fn indefinite_article(word: &str) -> &'static str {
+    match word.chars().next() {
+        Some('a' | 'e' | 'i' | 'o' | 'u' | 'A' | 'E' | 'I' | 'O' | 'U') => "an",
+        _ => "a",
+    }
+}
+
 pub fn generate_fail_recover_question(
     kind: GenerateFailKind,
     pins: &[PinFamily],
@@ -229,7 +236,10 @@ pub fn generate_fail_recover_question(
                 vec![
                     choice(
                         "switch-family",
-                        format!("Switch to a {family} checkpoint that loads"),
+                        format!(
+                            "Switch to {} {family} checkpoint that loads",
+                            indefinite_article(family)
+                        ),
                     ),
                     choice(
                         "switch-loads",
@@ -526,6 +536,33 @@ mod tests {
         assert!(labels
             .iter()
             .any(|l| l.to_ascii_lowercase().contains("krea")));
+        assert!(labels
+            .iter()
+            .any(|l| l == "Switch to a Krea 2 checkpoint that loads"));
+    }
+
+    #[test]
+    fn clip_recover_chip_uses_an_before_vowel_family() {
+        let q = generate_fail_recover_question(
+            GenerateFailKind::ClipMissing,
+            &[runner()],
+            "Illustrious",
+        )
+        .expect("clip recover question");
+        let labels: Vec<String> = q
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.get("label").and_then(|l| l.as_str()).map(str::to_string))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Switch to an Illustrious checkpoint that loads"),
+            "got {labels:?}"
+        );
+        assert!(!labels.iter().any(|l| l.contains("Switch to a Illustrious")));
     }
 
     #[test]
