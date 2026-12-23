@@ -4147,6 +4147,15 @@ fn phase_for_action(ty: &str) -> Option<&'static str> {
     }
 }
 
+const GENERATE_STREAM_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn action_keeps_stream_alive(ty: &str) -> bool {
+    matches!(
+        ty,
+        "generate_image" | "generate_video" | "run_session" | "install_asset"
+    )
+}
+
 struct ActionRun {
     loras: Vec<LoraIn>,
     image_model: Option<String>,
@@ -4160,6 +4169,9 @@ impl ActionRun {
         if let Some(label) = phase_for_action(&action.action_type) {
             self.phase.emit(label);
         }
+        if action_keeps_stream_alive(&action.action_type) {
+            return self.exec_keepalive(state, action).await;
+        }
         let v = execute_chat_action(
             state,
             action,
@@ -4171,6 +4183,34 @@ impl ActionRun {
         .await;
         self.absorb(action, &v);
         v
+    }
+
+    async fn exec_keepalive(&mut self, state: &AppState, action: &PlannedAction) -> Value {
+        let loras = self.loras.clone();
+        let image_model = self.image_model.clone();
+        let video_model = self.video_model.clone();
+        let backend = self.backend.clone();
+        let mut fut = std::pin::pin!(execute_chat_action(
+            state,
+            action,
+            &loras,
+            image_model.as_deref(),
+            video_model.as_deref(),
+            backend.as_deref(),
+        ));
+        loop {
+            tokio::select! {
+                v = &mut fut => {
+                    self.absorb(action, &v);
+                    return v;
+                }
+                _ = tokio::time::sleep(GENERATE_STREAM_HEARTBEAT) => {
+                    if let Some(label) = phase_for_action(&action.action_type) {
+                        self.phase.emit(label);
+                    }
+                }
+            }
+        }
     }
 
     fn absorb(&mut self, action: &PlannedAction, v: &Value) {
@@ -10670,6 +10710,21 @@ mod route_footer_tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn generate_actions_keep_the_chat_stream_alive() {
+        assert!(action_keeps_stream_alive("generate_image"));
+        assert!(action_keeps_stream_alive("generate_video"));
+        assert!(action_keeps_stream_alive("run_session"));
+        assert!(action_keeps_stream_alive("install_asset"));
+        assert!(!action_keeps_stream_alive("list_loras"));
+    }
+
+    #[test]
+    fn generate_stream_heartbeat_is_under_proxy_idle_timeout() {
+        assert!(GENERATE_STREAM_HEARTBEAT >= std::time::Duration::from_secs(10));
+        assert!(GENERATE_STREAM_HEARTBEAT <= std::time::Duration::from_secs(30));
+    }
 
     #[test]
     fn workspace_precondition_failed_is_412_with_revision() {
