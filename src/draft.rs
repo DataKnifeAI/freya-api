@@ -767,12 +767,56 @@ pub fn is_ready_confirm(message: &str) -> bool {
     )
 }
 
+/// Same-subject follow-up after an image: "another one, sitting on the railing".
+/// "another one of a dragon …" is a new subject, not a pose delta.
+pub fn same_subject_follow_up_cue(message: &str) -> bool {
+    follow_up_pose_clause(message).is_some()
+}
+
+/// Pose/scene remainder after stripping "another one" / "another image" cues.
+/// `None` when this is not a same-subject follow-up.
+fn follow_up_pose_clause(message: &str) -> Option<&str> {
+    let raw = message.trim();
+    let lower = raw.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "another one",
+        "another image",
+        "another picture",
+        "one more",
+    ];
+    for cue in CUES {
+        if !lower.starts_with(cue) {
+            continue;
+        }
+        let rest = raw[cue.len()..].trim_start();
+        let rest = rest.trim_start_matches(',').trim_start();
+        let rest_l = rest.to_ascii_lowercase();
+        if rest_l.starts_with("of her")
+            || rest_l.starts_with("of him")
+            || rest_l.starts_with("of them")
+            || rest_l.starts_with("of that")
+            || rest_l.starts_with("of this")
+            || rest_l.starts_with("of it")
+        {
+            return Some(rest);
+        }
+        if rest_l.starts_with("of ") {
+            return None;
+        }
+        return Some(rest);
+    }
+    None
+}
+
 pub fn looks_like_delta(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     // Pin / install / unpin are tool turns, not scene deltas — even when they
     // say "add the LoRA". Keep them out of iterate prompt-append paths.
     if looks_like_asset_tool_intent(message) {
         return false;
+    }
+    if same_subject_follow_up_cue(message) {
+        return true;
     }
     if genmeta::wants_reuse(&m) || genmeta::settings_command_only(message) {
         return true;
@@ -1362,7 +1406,15 @@ pub fn apply_message_with_prior(
                     out.prompt = msg.to_string();
                 } else if !genmeta::wants_reuse(msg) && !prompt_already_contains(&out.prompt, msg) {
                     let base = out.prompt.trim_end_matches('.').to_string();
-                    out.prompt = format!("{base}; {msg}");
+                    let clause = follow_up_pose_clause(msg)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(msg);
+                    if clause.eq_ignore_ascii_case(msg) {
+                        out.prompt = format!("{base}; {msg}");
+                    } else if !prompt_already_contains(&out.prompt, clause) {
+                        out.prompt = format!("{base}; {clause}");
+                    }
                 }
             } else if looks_like_scene_brief(msg) || ready_syntax(msg) {
                 out.prompt = strip_prompt_label(msg);
@@ -3176,6 +3228,39 @@ mod tests {
         };
         assert_eq!(classify("make it night", &d), Flow::Iterate);
         assert_eq!(classify("same settings", &d), Flow::Iterate);
+    }
+
+    #[test]
+    fn another_one_pose_after_image_iterates() {
+        let d = GenerateDraft {
+            prompt: "a person standing on a balcony, smiling, full body".into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let msg = "another one, sitting on the railing";
+        assert!(looks_like_delta(msg));
+        assert_eq!(classify(msg, &d), Flow::Iterate);
+        let next = apply_message(&d, msg, Flow::Iterate);
+        let p = next.prompt.to_ascii_lowercase();
+        assert!(p.contains("sitting on the railing"), "{p}");
+        assert!(!p.contains("another one"), "{p}");
+        assert_eq!(next.status, "ready");
+    }
+
+    #[test]
+    fn another_one_of_new_subject_is_not_a_delta() {
+        assert!(!looks_like_delta("another one of a dragon in a cave"));
+        let d = GenerateDraft {
+            prompt: "a person standing on a balcony".into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        assert_ne!(
+            classify("another one of a dragon in a cave", &d),
+            Flow::Iterate
+        );
     }
 
     #[test]

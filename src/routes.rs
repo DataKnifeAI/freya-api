@@ -5003,7 +5003,9 @@ fn selects_still_generation(
             crate::router::DirectMedia::Picture | crate::router::DirectMedia::Series
         ) || (route_still
             && !chat_not_media
-            && (heuristic_generate || flow == crate::draft::Flow::Generate)))
+            && (heuristic_generate
+                || flow == crate::draft::Flow::Generate
+                || flow == crate::draft::Flow::Iterate)))
 }
 
 async fn chat_run(
@@ -12251,5 +12253,17 @@ mod route_footer_tests {
             true,
             crate::draft::Flow::Generate,
         ));
+        assert!(
+            selects_still_generation(
+                false,
+                false,
+                crate::router::DirectMedia::None,
+                true,
+                false,
+                false,
+                crate::draft::Flow::Iterate,
+            ),
+            "a pose follow-up after an image is still generation"
+        );
     }
 }
