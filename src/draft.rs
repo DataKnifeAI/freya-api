@@ -1875,9 +1875,17 @@ pub fn pin_subject_conflict(
     draft_prompt: &str,
     pins: &[PinHint],
 ) -> Option<PinConflict> {
-    let has_character_pin = pins.iter().any(|p| pin_character_subject(p).is_some());
-    if has_character_pin && (scene_only_for_pin(message) || her_pose_follow_up(message)) {
-        return None;
+    if pinned_character_pose_turn(message, pins) {
+        let draft_user =
+            user_subject_token(draft_prompt).or_else(|| declared_user_subject(draft_prompt, pins));
+        let draft_matches_pin = draft_user.as_ref().is_some_and(|user| {
+            pins.iter().any(|p| {
+                pin_character_subject(p).is_some_and(|s| user == &s || phrase_present(user, &s))
+            })
+        });
+        if draft_user.is_none() || draft_matches_pin {
+            return None;
+        }
     }
     let from_message = user_subject_token(message).or_else(|| {
         let draft_subject =
@@ -2303,7 +2311,33 @@ fn scene_only_for_pin(message: &str) -> bool {
     if lower.trim().starts_with("her ") && !her_pose_follow_up(message) {
         return false;
     }
+    if !pose_or_setting_cue(lower.as_str()) {
+        return false;
+    }
     user_subject_token(message).is_none()
+}
+
+pub fn pinned_character_pose_turn(message: &str, pins: &[PinHint]) -> bool {
+    pins.iter().any(|p| pin_character_subject(p).is_some())
+        && (scene_only_for_pin(message) || her_pose_follow_up(message))
+}
+
+fn pose_or_setting_cue(lower: &str) -> bool {
+    const CUES: &[&str] = &[
+        "standing",
+        "sitting",
+        "smiling",
+        "balcony",
+        "full body",
+        "outdoor",
+        "daylight",
+        "portrait",
+        "posing",
+        "walking",
+        "railing",
+        "leaning",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
 }
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
@@ -2983,6 +3017,10 @@ mod tests {
         let once = fill_pin_subject(pose, &pins);
         assert_eq!(fill_pin_subject(&once, &pins), once);
         assert!(pin_subject_conflict("her sister in a dress", "", &pins).is_some());
+        assert!(!fill_pin_subject("make it night", &pins)
+            .to_ascii_lowercase()
+            .contains("example-knight"));
+        assert!(pin_subject_conflict(pose, "draw a dog", &pins).is_some());
     }
 
     #[test]

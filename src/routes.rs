@@ -5199,8 +5199,17 @@ async fn chat_run(
     let inbound_draft = draft.clone();
     // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
-    let filled_for_flow = crate::draft::fill_pin_subject(&req.message, &pin_hints(&req.loras));
-    let mut flow = crate::draft::classify(&filled_for_flow, &draft);
+    let mut flow = crate::draft::classify(&req.message, &draft);
+    if flow == crate::draft::Flow::Interview {
+        let hints = pin_hints(&req.loras);
+        if crate::draft::pinned_character_pose_turn(&req.message, &hints) {
+            flow = if draft.has_prior_generate() {
+                crate::draft::Flow::Iterate
+            } else {
+                crate::draft::Flow::Generate
+            };
+        }
+    }
     let mut converse_draft_patch: Option<Value> = None;
     let mut converse_questions: Option<Value> = None;
     let mut draft_applied = false;
