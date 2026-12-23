@@ -791,6 +791,10 @@ fn follow_up_pose_clause(message: &str) -> Option<&str> {
         let rest = raw[cue.len()..].trim_start();
         let rest = rest.trim_start_matches(',').trim_start();
         let rest_l = rest.to_ascii_lowercase();
+        let next = lower[cue.len()..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
         if rest_l.starts_with("of her")
             || rest_l.starts_with("of him")
             || rest_l.starts_with("of them")
@@ -1406,14 +1410,15 @@ pub fn apply_message_with_prior(
                     out.prompt = msg.to_string();
                 } else if !genmeta::wants_reuse(msg) && !prompt_already_contains(&out.prompt, msg) {
                     let base = out.prompt.trim_end_matches('.').to_string();
-                    let clause = follow_up_pose_clause(msg)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(msg);
-                    if clause.eq_ignore_ascii_case(msg) {
-                        out.prompt = format!("{base}; {msg}");
-                    } else if !prompt_already_contains(&out.prompt, clause) {
-                        out.prompt = format!("{base}; {clause}");
+                    match follow_up_pose_clause(msg).map(str::trim) {
+                        Some("") => {}
+                        Some(clause) if !prompt_already_contains(&out.prompt, clause) => {
+                            out.prompt = format!("{base}; {clause}");
+                        }
+                        Some(_) => {}
+                        None => {
+                            out.prompt = format!("{base}; {msg}");
+                        }
                     }
                 }
             } else if looks_like_scene_brief(msg) || ready_syntax(msg) {
@@ -3246,6 +3251,22 @@ mod tests {
         assert!(p.contains("sitting on the railing"), "{p}");
         assert!(!p.contains("another one"), "{p}");
         assert_eq!(next.status, "ready");
+    }
+
+    #[test]
+    fn bare_another_one_does_not_append_the_cue() {
+        let d = GenerateDraft {
+            prompt: "a person standing on a balcony".into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let next = apply_message(&d, "another one", Flow::Iterate);
+        assert_eq!(next.prompt, d.prompt);
+        assert!(!next.prompt.to_ascii_lowercase().contains("another one"));
+        assert_eq!(next.status, "ready");
+        assert!(looks_like_delta("another one"));
+        assert!(!looks_like_delta("another onesie on a bench"));
     }
 
     #[test]
