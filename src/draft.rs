@@ -1876,9 +1876,7 @@ pub fn pin_subject_conflict(
     pins: &[PinHint],
 ) -> Option<PinConflict> {
     let has_character_pin = pins.iter().any(|p| pin_character_subject(p).is_some());
-    if has_character_pin
-        && (scene_only_for_pin(message) || message.trim().to_ascii_lowercase().starts_with("her "))
-    {
+    if has_character_pin && (scene_only_for_pin(message) || her_pose_follow_up(message)) {
         return None;
     }
     let from_message = user_subject_token(message).or_else(|| {
@@ -2254,29 +2252,37 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
         .map(str::trim)
         .filter(|s| s.chars().count() >= 2)
         .unwrap_or(headline.as_str());
-    if subject.is_empty() || phrase_present(trimmed, subject) {
+    let token = subject.split(',').next().unwrap_or(subject).trim();
+    if subject.is_empty()
+        || phrase_present(trimmed, subject)
+        || (!token.is_empty() && phrase_present(trimmed, token))
+    {
         return trimmed.to_string();
     }
-    let padded = format!(" {trimmed} ");
-    let lower = padded.to_ascii_lowercase();
-    let pronoun = [" her ", " him ", " she ", " he ", " them "]
-        .iter()
-        .any(|p| lower.contains(p))
-        || trimmed.to_ascii_lowercase().starts_with("her ");
-    if trimmed.to_ascii_lowercase().starts_with("her ") {
-        return format!("{subject} {}", trimmed[4..].trim());
-    }
-    if pronoun {
-        return format!("{subject}, {trimmed}");
+    if her_pose_follow_up(trimmed) {
+        let rest = trimmed[4..].trim();
+        return format!("{token} {rest}");
     }
     if scene_only_for_pin(trimmed) {
-        let token = subject.split(',').next().unwrap_or(subject).trim();
         if token.is_empty() {
             return trimmed.to_string();
         }
         return format!("{token}, {trimmed}");
     }
     trimmed.to_string()
+}
+
+fn her_pose_follow_up(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("her ").map(str::trim).unwrap_or("");
+    if rest.is_empty() {
+        return false;
+    }
+    const POSE: &[&str] = &[
+        "sitting", "standing", "smiling", "walking", "running", "lying", "kneeling", "posing",
+        "looking", "leaning",
+    ];
+    POSE.iter().any(|p| rest.starts_with(p))
 }
 
 fn scene_only_for_pin(message: &str) -> bool {
@@ -2294,12 +2300,15 @@ fn scene_only_for_pin(message: &str) -> bool {
     if lower.contains("draw ") || lower.contains("make a ") || lower.contains("make an ") {
         return false;
     }
+    if lower.trim().starts_with("her ") && !her_pose_follow_up(message) {
+        return false;
+    }
     user_subject_token(message).is_none()
 }
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
-    let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
+    let scene = strip_agent_wrappers(message);
     let skip_lookup = pin_covers_lookup(pins, message, message)
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
             && pins.iter().any(|p| !pin_is_style_or_landscape(p))
@@ -2971,6 +2980,9 @@ mod tests {
             "{her}"
         );
         assert!(!her.to_ascii_lowercase().starts_with("her "), "{her}");
+        let once = fill_pin_subject(pose, &pins);
+        assert_eq!(fill_pin_subject(&once, &pins), once);
+        assert!(pin_subject_conflict("her sister in a dress", "", &pins).is_some());
     }
 
     #[test]
