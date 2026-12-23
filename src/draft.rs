@@ -1876,6 +1876,9 @@ pub fn pin_subject_conflict(
     pins: &[PinHint],
 ) -> Option<PinConflict> {
     if pinned_character_pose_turn(message, pins) {
+        if draft_prompt.trim().is_empty() || pinned_character_pose_turn(draft_prompt, pins) {
+            return None;
+        }
         let draft_user =
             user_subject_token(draft_prompt).or_else(|| declared_user_subject(draft_prompt, pins));
         let draft_matches_pin = draft_user.as_ref().is_some_and(|user| {
@@ -3060,6 +3063,9 @@ mod tests {
             "her sitting, make it warmer",
             &pins
         ));
+        let filled = fill_pin_subject(pose, &pins);
+        assert!(pin_subject_conflict(pose, pose, &pins).is_none());
+        assert!(pin_subject_conflict(pose, &filled, &pins).is_none());
     }
 
     #[test]
