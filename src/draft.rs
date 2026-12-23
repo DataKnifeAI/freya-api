@@ -1876,10 +1876,17 @@ pub fn pin_subject_conflict(
     pins: &[PinHint],
 ) -> Option<PinConflict> {
     if pinned_character_pose_turn(message, pins) {
-        let lower = draft_prompt.to_ascii_lowercase();
-        let names_subject =
-            lower.contains("draw ") || lower.contains("make a ") || lower.contains("make an ");
-        if !names_subject {
+        if draft_prompt.trim().is_empty() || pinned_character_pose_turn(draft_prompt, pins) {
+            return None;
+        }
+        let draft_user =
+            user_subject_token(draft_prompt).or_else(|| declared_user_subject(draft_prompt, pins));
+        let draft_matches_pin = draft_user.as_ref().is_some_and(|user| {
+            pins.iter().any(|p| {
+                pin_character_subject(p).is_some_and(|s| user == &s || phrase_present(user, &s))
+            })
+        });
+        if draft_user.is_none() || draft_matches_pin {
             return None;
         }
     }
