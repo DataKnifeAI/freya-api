@@ -11,6 +11,14 @@ pub enum RuntimeKind {
     None,
 }
 
+impl RuntimeKind {
+    pub fn can_control(self) -> bool {
+        matches!(self, RuntimeKind::Docker | RuntimeKind::Systemd)
+    }
+}
+
+pub const REMOTE_CTL_UNAVAILABLE: &str = "Start/Stop only apply when this API host runs the worker. External GPU workers are rolled by the host updater, not Studio.";
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
     pub kind: RuntimeKind,
@@ -30,6 +38,7 @@ impl RuntimeStatus {
             "name": self.name,
             "running": self.running,
             "detail": self.detail,
+            "canControl": self.kind.can_control(),
         })
     }
 }
@@ -46,9 +55,7 @@ pub async fn detect(container: &str, unit: &str) -> RuntimeStatus {
         kind: RuntimeKind::None,
         name: container.to_string(),
         running: None,
-        detail: format!(
-            "no docker container `{container}` and no systemd unit `{unit}` — start/stop unavailable for remote workers"
-        ),
+        detail: REMOTE_CTL_UNAVAILABLE.into(),
     }
 }
 
@@ -167,5 +174,31 @@ pub async fn stop(container: &str, unit: &str) -> Result<RuntimeStatus, String> 
             warn!(%detected.detail, "worker stop requested but no local runtime");
             Err(detected.detail)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_workers_cannot_be_started_from_studio() {
+        assert!(!RuntimeKind::None.can_control());
+        assert!(RuntimeKind::Docker.can_control());
+        assert!(RuntimeKind::Systemd.can_control());
+        let st = RuntimeStatus {
+            kind: RuntimeKind::None,
+            name: "example-worker".into(),
+            running: None,
+            detail: REMOTE_CTL_UNAVAILABLE.into(),
+        };
+        let v = st.to_json();
+        assert_eq!(v["canControl"], false);
+        assert_eq!(v["kind"], "none");
+        let s = v["detail"].as_str().unwrap();
+        assert!(s.contains("host updater"));
+        assert!(!s.contains("`"));
+        assert!(!s.contains("docker container"));
+        assert!(!s.contains("systemd unit"));
     }
 }
