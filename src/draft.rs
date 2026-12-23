@@ -1875,6 +1875,12 @@ pub fn pin_subject_conflict(
     draft_prompt: &str,
     pins: &[PinHint],
 ) -> Option<PinConflict> {
+    let has_character_pin = pins.iter().any(|p| pin_character_subject(p).is_some());
+    if has_character_pin
+        && (scene_only_for_pin(message) || message.trim().to_ascii_lowercase().starts_with("her "))
+    {
+        return None;
+    }
     let from_message = user_subject_token(message).or_else(|| {
         let draft_subject =
             user_subject_token(draft_prompt).or_else(|| declared_user_subject(draft_prompt, pins));
@@ -2233,7 +2239,7 @@ pub fn strip_agent_wrappers(message: &str) -> String {
     text
 }
 
-fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
+pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
     let trimmed = scene.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -2257,18 +2263,43 @@ fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
         .iter()
         .any(|p| lower.contains(p))
         || trimmed.to_ascii_lowercase().starts_with("her ");
-    if !pronoun {
-        return trimmed.to_string();
-    }
     if trimmed.to_ascii_lowercase().starts_with("her ") {
         return format!("{subject} {}", trimmed[4..].trim());
     }
-    format!("{subject}, {trimmed}")
+    if pronoun {
+        return format!("{subject}, {trimmed}");
+    }
+    if scene_only_for_pin(trimmed) {
+        let token = subject.split(',').next().unwrap_or(subject).trim();
+        if token.is_empty() {
+            return trimmed.to_string();
+        }
+        return format!("{token}, {trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn scene_only_for_pin(message: &str) -> bool {
+    if looks_like_open_media_request(message)
+        || looks_like_asset_tool_intent(message)
+        || crate::router::message_is_chat_not_media(message)
+    {
+        return false;
+    }
+    let n = message.split_whitespace().count();
+    if !(3..=24).contains(&n) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("draw ") || lower.contains("make a ") || lower.contains("make an ") {
+        return false;
+    }
+    user_subject_token(message).is_none()
 }
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
-    let scene = strip_agent_wrappers(message);
+    let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
     let skip_lookup = pin_covers_lookup(pins, message, message)
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
             && pins.iter().any(|p| !pin_is_style_or_landscape(p))
@@ -2914,6 +2945,32 @@ mod tests {
             "style",
         )];
         assert!(pin_subject_conflict("example-red-fox", "", &style).is_none());
+    }
+
+    #[test]
+    fn scene_only_after_character_pin_is_not_conflict() {
+        let pins = [example_pin(
+            "example-character-lora",
+            "example_trigger",
+            Some("example-knight"),
+            "character",
+        )];
+        let pose = "standing on a balcony, smiling, full body";
+        assert!(pin_subject_conflict(pose, "", &pins).is_none());
+        assert!(pin_subject_conflict("her sitting on the railing", "", &pins).is_none());
+        let filled = fill_pin_subject(pose, &pins);
+        assert!(
+            filled.to_ascii_lowercase().contains("example-knight"),
+            "{filled}"
+        );
+        assert!(filled.contains("standing on a balcony"), "{filled}");
+        assert_eq!(classify(&filled, &GenerateDraft::default()), Flow::Generate);
+        let her = fill_pin_subject("her sitting on the railing", &pins);
+        assert!(
+            her.to_ascii_lowercase().starts_with("example-knight"),
+            "{her}"
+        );
+        assert!(!her.to_ascii_lowercase().starts_with("her "), "{her}");
     }
 
     #[test]
