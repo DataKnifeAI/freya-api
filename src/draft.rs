@@ -2267,7 +2267,7 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
     {
         return trimmed.to_string();
     }
-    if her_pose_follow_up(trimmed) && !chat_or_tool_or_iterate(trimmed) {
+    if her_pose_follow_up(trimmed) {
         let rest = trimmed.trim()[4..].trim();
         return format!("{token} {rest}");
     }
@@ -2281,6 +2281,9 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
 }
 
 fn her_pose_follow_up(message: &str) -> bool {
+    if chat_or_tool_or_iterate(message) {
+        return false;
+    }
     let lower = message.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix("her ").map(str::trim).unwrap_or("");
     if rest.is_empty() {
@@ -3051,6 +3054,10 @@ mod tests {
             .contains("example-knight"));
         assert!(pinned_character_pose_turn(
             &strip_agent_wrappers(wrapped),
+            &pins
+        ));
+        assert!(!pinned_character_pose_turn(
+            "her sitting, make it warmer",
             &pins
         ));
     }
