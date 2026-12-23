@@ -2267,8 +2267,8 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
     {
         return trimmed.to_string();
     }
-    if her_pose_follow_up(trimmed) {
-        let rest = trimmed[4..].trim();
+    if her_pose_follow_up(trimmed) && !chat_or_tool_or_iterate(trimmed) {
+        let rest = trimmed.trim()[4..].trim();
         return format!("{token} {rest}");
     }
     if scene_only_for_pin(trimmed) {
@@ -2288,16 +2288,13 @@ fn her_pose_follow_up(message: &str) -> bool {
     }
     const POSE: &[&str] = &[
         "sitting", "standing", "smiling", "walking", "running", "lying", "kneeling", "posing",
-        "looking", "leaning", "on ",
+        "leaning", "on ",
     ];
     POSE.iter().any(|p| rest.starts_with(p))
 }
 
 fn scene_only_for_pin(message: &str) -> bool {
-    if looks_like_open_media_request(message)
-        || looks_like_asset_tool_intent(message)
-        || crate::router::message_is_chat_not_media(message)
-    {
+    if chat_or_tool_or_iterate(message) {
         return false;
     }
     let n = message.split_whitespace().count();
@@ -2305,7 +2302,12 @@ fn scene_only_for_pin(message: &str) -> bool {
         return false;
     }
     let lower = message.to_ascii_lowercase();
-    if lower.contains("draw ") || lower.contains("make a ") || lower.contains("make an ") {
+    if lower.contains("draw ")
+        || lower.contains("make a ")
+        || lower.contains("make an ")
+        || lower.contains("make the ")
+        || lower.contains("make it ")
+    {
         return false;
     }
     if lower.trim().starts_with("her ") && !her_pose_follow_up(message) {
@@ -2318,8 +2320,24 @@ fn scene_only_for_pin(message: &str) -> bool {
 }
 
 pub fn pinned_character_pose_turn(message: &str, pins: &[PinHint]) -> bool {
+    let scene = strip_agent_wrappers(message);
     pins.iter().any(|p| pin_character_subject(p).is_some())
-        && (scene_only_for_pin(message) || her_pose_follow_up(message))
+        && (scene_only_for_pin(&scene) || her_pose_follow_up(&scene))
+}
+
+fn chat_or_tool_or_iterate(message: &str) -> bool {
+    looks_like_open_media_request(message)
+        || looks_like_asset_tool_intent(message)
+        || crate::router::message_is_chat_not_media(message)
+        || iterate_instruction(message)
+}
+
+fn iterate_instruction(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    lower.contains("make the ")
+        || lower.contains("make it ")
+        || lower.contains("warmer")
+        || lower.contains("cooler")
 }
 
 fn pose_or_setting_cue(lower: &str) -> bool {
@@ -3021,6 +3039,20 @@ mod tests {
             .to_ascii_lowercase()
             .contains("example-knight"));
         assert!(pin_subject_conflict(pose, "draw a dog", &pins).is_some());
+        assert!(!fill_pin_subject("her looking at the docs", &pins)
+            .to_ascii_lowercase()
+            .contains("example-knight"));
+        assert!(!fill_pin_subject("make the portrait warmer", &pins)
+            .to_ascii_lowercase()
+            .contains("example-knight"));
+        let wrapped = "generate an image of standing on a balcony, smiling, full body";
+        assert!(fill_pin_subject(&strip_agent_wrappers(wrapped), &pins)
+            .to_ascii_lowercase()
+            .contains("example-knight"));
+        assert!(pinned_character_pose_turn(
+            &strip_agent_wrappers(wrapped),
+            &pins
+        ));
     }
 
     #[test]

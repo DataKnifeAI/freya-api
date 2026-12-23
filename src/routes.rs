@@ -5202,7 +5202,10 @@ async fn chat_run(
     let mut flow = crate::draft::classify(&req.message, &draft);
     if flow == crate::draft::Flow::Interview {
         let hints = pin_hints(&req.loras);
-        if crate::draft::pinned_character_pose_turn(&req.message, &hints) {
+        if crate::draft::pinned_character_pose_turn(
+            &crate::draft::strip_agent_wrappers(&req.message),
+            &hints,
+        ) {
             flow = if draft.has_prior_generate() {
                 crate::draft::Flow::Iterate
             } else {
