@@ -2280,7 +2280,7 @@ fn her_pose_follow_up(message: &str) -> bool {
     }
     const POSE: &[&str] = &[
         "sitting", "standing", "smiling", "walking", "running", "lying", "kneeling", "posing",
-        "looking", "leaning",
+        "looking", "leaning", "on ",
     ];
     POSE.iter().any(|p| rest.starts_with(p))
 }
@@ -2308,7 +2308,7 @@ fn scene_only_for_pin(message: &str) -> bool {
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
-    let scene = strip_agent_wrappers(message);
+    let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
     let skip_lookup = pin_covers_lookup(pins, message, message)
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
             && pins.iter().any(|p| !pin_is_style_or_landscape(p))
