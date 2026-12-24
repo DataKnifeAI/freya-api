@@ -869,9 +869,15 @@ pub fn looks_like_asset_tool_intent(message: &str) -> bool {
     if m.is_empty() {
         return false;
     }
-    if m.contains("have it installed")
+    let installed_phrase = m.contains("have it installed")
         || m.contains("have them installed")
-        || m.contains("have that installed")
+        || m.contains("have that installed");
+    if installed_phrase
+        && !m.contains("don't have")
+        && !m.contains("dont have")
+        && !m.contains("do not have")
+        && !m.contains("haven't")
+        && !m.contains("have not")
     {
         return true;
     }
@@ -3373,6 +3379,9 @@ mod tests {
         );
         assert!(!looks_like_asset_tool_intent(
             "I have a balcony installed in the scene"
+        ));
+        assert!(!looks_like_asset_tool_intent(
+            "I don't have it installed yet"
         ));
     }
 
