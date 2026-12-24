@@ -4609,7 +4609,10 @@ fn subject_query(message: &str) -> String {
         let color = query_listed(&tok.key, QUERY_COLOR);
         if color && i + 1 < tokens.len() {
             let nxt = &tokens[i + 1];
-            if !query_listed(&nxt.key, QUERY_INSTRUCTION) && !query_listed(&nxt.key, QUERY_SCENE) {
+            if nxt.key.chars().count() >= 4
+                && !query_listed(&nxt.key, QUERY_INSTRUCTION)
+                && !query_listed(&nxt.key, QUERY_SCENE)
+            {
                 flush(&mut spans, &mut cur, &mut scene_only);
                 spans.push((vec![tok.display.clone(), nxt.display.clone()], false));
                 i += 2;
@@ -11769,6 +11772,8 @@ mod route_footer_tests {
             subject_query("silver hawk running in a race").to_ascii_lowercase(),
             "silver hawk"
         );
+        let red = subject_query("a woman in a red dress at night");
+        assert!(!red.to_ascii_lowercase().contains("red dress"), "{red}");
         let installed = subject_query("I have it installed example-knight").to_ascii_lowercase();
         assert!(
             installed.contains("example-knight") || installed.contains("example knight"),

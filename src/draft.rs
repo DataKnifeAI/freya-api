@@ -872,7 +872,6 @@ pub fn looks_like_asset_tool_intent(message: &str) -> bool {
     if m.contains("have it installed")
         || m.contains("have them installed")
         || m.contains("have that installed")
-        || (m.contains("i have") && m.contains(" installed"))
     {
         return true;
     }
@@ -3372,6 +3371,9 @@ mod tests {
             "{}",
             next.prompt
         );
+        assert!(!looks_like_asset_tool_intent(
+            "I have a balcony installed in the scene"
+        ));
     }
 
     #[test]
