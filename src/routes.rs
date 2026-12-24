@@ -11769,14 +11769,10 @@ mod route_footer_tests {
             subject_query("silver hawk running in a race").to_ascii_lowercase(),
             "silver hawk"
         );
-        assert_eq!(
-            subject_query("I have it installed example-knight")
-                .to_ascii_lowercase()
-                .contains("example-knight")
-                || subject_query("I have it installed example-knight")
-                    .to_ascii_lowercase()
-                    .contains("example knight"),
-            true,
+        let installed = subject_query("I have it installed example-knight").to_ascii_lowercase();
+        assert!(
+            installed.contains("example-knight") || installed.contains("example knight"),
+            "{installed}"
         );
     }
 
