@@ -4528,6 +4528,11 @@ const QUERY_SCENE: &[&str] = &[
     "foreground",
 ];
 
+const QUERY_COLOR: &[&str] = &[
+    "emerald", "crimson", "scarlet", "pink", "red", "blue", "black", "white", "gold", "golden",
+    "silver", "purple", "violet", "green", "yellow", "orange", "teal", "cyan", "ivory", "nude",
+];
+
 fn query_key(word: &str) -> String {
     word.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -4596,9 +4601,21 @@ fn subject_query(message: &str) -> String {
                 *scene_only = true;
             }
         };
-    for tok in &tokens {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
         let instruction = query_listed(&tok.key, QUERY_INSTRUCTION);
         let scene = query_listed(&tok.key, QUERY_SCENE);
+        let color = query_listed(&tok.key, QUERY_COLOR);
+        if color && i + 1 < tokens.len() {
+            let nxt = &tokens[i + 1];
+            if !query_listed(&nxt.key, QUERY_INSTRUCTION) && !query_listed(&nxt.key, QUERY_SCENE) {
+                flush(&mut spans, &mut cur, &mut scene_only);
+                spans.push((vec![tok.display.clone(), nxt.display.clone()], false));
+                i += 2;
+                continue;
+            }
+        }
         if tok.cap && !instruction && cur.len() < 6 {
             if !scene {
                 scene_only = false;
@@ -4610,6 +4627,7 @@ fn subject_query(message: &str) -> String {
         } else {
             flush(&mut spans, &mut cur, &mut scene_only);
         }
+        i += 1;
     }
     flush(&mut spans, &mut cur, &mut scene_only);
     let named: Vec<&(Vec<String>, bool)> = spans.iter().filter(|(_, scene)| !scene).collect();
@@ -11746,6 +11764,19 @@ mod route_footer_tests {
         assert!(
             lets.to_ascii_lowercase().contains("example runner"),
             "{lets}"
+        );
+        assert_eq!(
+            subject_query("silver hawk running in a race").to_ascii_lowercase(),
+            "silver hawk"
+        );
+        assert_eq!(
+            subject_query("I have it installed example-knight")
+                .to_ascii_lowercase()
+                .contains("example-knight")
+                || subject_query("I have it installed example-knight")
+                    .to_ascii_lowercase()
+                    .contains("example knight"),
+            true,
         );
     }
 

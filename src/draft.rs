@@ -869,6 +869,13 @@ pub fn looks_like_asset_tool_intent(message: &str) -> bool {
     if m.is_empty() {
         return false;
     }
+    if m.contains("have it installed")
+        || m.contains("have them installed")
+        || m.contains("have that installed")
+        || (m.contains("i have") && m.contains(" installed"))
+    {
+        return true;
+    }
     // Explicit pin / unpin phrasing (session LoRA pins).
     if m.contains("unpin") {
         return true;
@@ -3352,6 +3359,19 @@ mod tests {
         assert!(patched_empty.prompt.trim().is_empty());
         let applied_empty = apply_message(&empty, pin, Flow::Interview);
         assert!(applied_empty.prompt.trim().is_empty());
+    }
+
+    #[test]
+    fn installed_phrase_is_pin_intent() {
+        let msg = "I have it installed example-knight";
+        assert!(looks_like_asset_tool_intent(msg));
+        let empty = GenerateDraft::default();
+        let next = apply_message(&empty, msg, Flow::Interview);
+        assert!(
+            !next.prompt.to_ascii_lowercase().contains("installed"),
+            "{}",
+            next.prompt
+        );
     }
 
     #[test]
