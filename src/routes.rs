@@ -7145,7 +7145,12 @@ fn session_lora_pins(loras: Vec<LoraIn>) -> Vec<LoraIn> {
 }
 
 /// Fill missing path / modelType / ids on a pin_lora card from Installed worker assets.
-async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Value {
+async fn enrich_pin_card_from_installed(state: &AppState, card: Value) -> Value {
+    let installed = installed_asset_values(state).await;
+    resolve_pin_card_from_installed(card, &installed)
+}
+
+fn resolve_pin_card_from_installed(mut card: Value, installed: &[Value]) -> Value {
     let path = card
         .get("path")
         .or_else(|| card.get("destPath"))
@@ -7162,11 +7167,6 @@ async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Va
         .to_string();
     let has_path = !path.is_empty();
     let has_type = !model_type.is_empty();
-    if has_path && has_type {
-        return card;
-    }
-
-    let installed = installed_asset_values(state).await;
     if installed.is_empty() {
         // Default type so name-only pins still sanitize as LoRA.
         if !has_type {
@@ -7174,6 +7174,15 @@ async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Va
                 obj.insert("modelType".into(), json!("LORA"));
             }
         }
+        return card;
+    }
+    let path_on_installed = has_path
+        && installed.iter().any(|a| {
+            a.get("path")
+                .and_then(|p| p.as_str())
+                .is_some_and(|p| p == path)
+        });
+    if path_on_installed && has_type {
         return card;
     }
 
@@ -7246,7 +7255,7 @@ async fn enrich_pin_card_from_installed(state: &AppState, mut card: Value) -> Va
     };
 
     if let Some(obj) = card.as_object_mut() {
-        if !has_path {
+        if !has_path || !path_on_installed {
             if let Some(p) = hit.get("path").and_then(|p| p.as_str()) {
                 obj.insert("path".into(), json!(p));
             }
@@ -11778,6 +11787,26 @@ mod route_footer_tests {
         assert!(
             installed.contains("example-knight") || installed.contains("example knight"),
             "{installed}"
+        );
+    }
+
+    #[test]
+    fn planner_typo_path_is_replaced_from_installed() {
+        let installed = vec![json!({
+            "name": "Example Character",
+            "path": "loras/example-character-lora.safetensors",
+            "modelType": "LORA",
+            "baseModel": "Illustrious"
+        })];
+        let card = json!({
+            "name": "Example Character",
+            "path": "loras/example-character-lroa.safetensors",
+            "modelType": "LORA"
+        });
+        let out = resolve_pin_card_from_installed(card, &installed);
+        assert_eq!(
+            out.get("path").and_then(|p| p.as_str()),
+            Some("loras/example-character-lora.safetensors")
         );
     }
 
