@@ -1,4 +1,5 @@
 //! Civitai search / download URL helpers (requires user-provided API key).
+#![allow(clippy::items_after_test_module)]
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
