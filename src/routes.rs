@@ -7150,6 +7150,14 @@ async fn enrich_pin_card_from_installed(state: &AppState, card: Value) -> Value 
     resolve_pin_card_from_installed(card, &installed)
 }
 
+fn lora_file_stem(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches(".safetensors")
+        .to_ascii_lowercase()
+}
+
 fn resolve_pin_card_from_installed(mut card: Value, installed: &[Value]) -> Value {
     let path = card
         .get("path")
@@ -7176,11 +7184,13 @@ fn resolve_pin_card_from_installed(mut card: Value, installed: &[Value]) -> Valu
         }
         return card;
     }
+    let want_stem = lora_file_stem(&path);
     let path_on_installed = has_path
+        && !want_stem.is_empty()
         && installed.iter().any(|a| {
             a.get("path")
                 .and_then(|p| p.as_str())
-                .is_some_and(|p| p == path)
+                .is_some_and(|p| lora_file_stem(p) == want_stem)
         });
     if path_on_installed && has_type {
         return card;
@@ -11792,12 +11802,20 @@ mod route_footer_tests {
 
     #[test]
     fn planner_typo_path_is_replaced_from_installed() {
-        let installed = vec![json!({
-            "name": "Example Character",
-            "path": "loras/example-character-lora.safetensors",
-            "modelType": "LORA",
-            "baseModel": "Illustrious"
-        })];
+        let installed = vec![
+            json!({
+                "name": "Example Character",
+                "path": "loras/example-character-lora.safetensors",
+                "modelType": "LORA",
+                "baseModel": "Illustrious"
+            }),
+            json!({
+                "name": "Example Character v2",
+                "path": "loras/example-character-v2.safetensors",
+                "modelType": "LORA",
+                "baseModel": "Illustrious"
+            }),
+        ];
         let card = json!({
             "name": "Example Character",
             "path": "loras/example-character-lroa.safetensors",
@@ -11807,6 +11825,17 @@ mod route_footer_tests {
         assert_eq!(
             out.get("path").and_then(|p| p.as_str()),
             Some("loras/example-character-lora.safetensors")
+        );
+        let prefixed = json!({
+            "name": "Example Character",
+            "path": "example-character-v2.safetensors",
+            "modelType": "LORA"
+        });
+        let kept = resolve_pin_card_from_installed(prefixed, &installed);
+        let kept_path = kept.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        assert!(
+            lora_file_stem(kept_path) == "example-character-v2",
+            "{kept_path}"
         );
     }
 
