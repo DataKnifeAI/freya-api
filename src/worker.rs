@@ -249,6 +249,9 @@ impl DiffusionWorkerClient {
         if let Some(clip) = call.clip_skip {
             body["clipSkip"] = Value::from(clip);
         }
+        if !call.loras.is_empty() {
+            body["loraRequest"] = serde_json::to_value(&call.loras)?;
+        }
         let resp = self
             .apply_auth(
                 self.http

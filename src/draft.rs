@@ -1817,6 +1817,10 @@ fn declared_user_subject(text: &str, pins: &[PinHint]) -> Option<String> {
     if stripped.is_empty() || stripped.split_whitespace().count() > 8 {
         return None;
     }
+    if pose_or_setting_cue(stripped) || stripped.contains("herself") || stripped.contains("himself")
+    {
+        return None;
+    }
     if !cleaned.contains("draw ")
         && example_tokens(&cleaned).is_empty()
         && stripped.contains(" and ")
@@ -2300,6 +2304,13 @@ fn her_pose_follow_up(message: &str) -> bool {
         return false;
     }
     let lower = message.trim().to_ascii_lowercase();
+    if lower.contains(" herself")
+        || lower.contains(" himself")
+        || lower.ends_with("herself")
+        || lower.ends_with("himself")
+    {
+        return true;
+    }
     let rest = lower.strip_prefix("her ").map(str::trim).unwrap_or("");
     if rest.is_empty() {
         return false;
@@ -2372,6 +2383,9 @@ fn pose_or_setting_cue(lower: &str) -> bool {
         "walking",
         "railing",
         "leaning",
+        "rooftop",
+        "night",
+        "city light",
     ];
     CUES.iter().any(|c| lower.contains(c))
 }
@@ -3037,6 +3051,13 @@ mod tests {
         let pose = "standing on a balcony, smiling, full body";
         assert!(pin_subject_conflict(pose, "", &pins).is_none());
         assert!(pin_subject_conflict("her sitting on the railing", "", &pins).is_none());
+        assert!(pin_subject_conflict("naked fingering herself", "", &pins).is_none());
+        assert!(pin_subject_conflict(
+            "the rooftop at night with city lights",
+            "example-knight standing on a rooftop",
+            &pins,
+        )
+        .is_none());
         let filled = fill_pin_subject(pose, &pins);
         assert!(
             filled.to_ascii_lowercase().contains("example-knight"),
