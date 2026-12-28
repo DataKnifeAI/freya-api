@@ -2658,7 +2658,7 @@ async fn execute_chat_action(
                 backend_choice,
                 video_model.map(str::to_string),
                 style_ref_from_args(&args),
-                vec![],
+                pinned.to_vec(),
             );
             req.modality = Some(modality);
             req.duration = args.get("duration").and_then(|d| d.as_i64());
@@ -8527,7 +8527,21 @@ async fn run_motion_generate(
             let call = crate::worker::GenCall {
                 prompt: final_prompt.to_string(),
                 model: gif_model.clone(),
-                loras: vec![],
+                loras: req
+                    .loras
+                    .iter()
+                    .map(|l| crate::worker::LoraWeight {
+                        lora_name: l
+                            .path
+                            .as_deref()
+                            .and_then(|p| std::path::Path::new(p).file_stem())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(l.name.as_str())
+                            .to_string(),
+                        lora_scale: l.scale,
+                    })
+                    .collect(),
                 size: req.size.clone(),
                 seed: req.seed,
                 negative: req.negative_prompt.clone(),
