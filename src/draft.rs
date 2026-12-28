@@ -1817,8 +1817,7 @@ fn declared_user_subject(text: &str, pins: &[PinHint]) -> Option<String> {
     if stripped.is_empty() || stripped.split_whitespace().count() > 8 {
         return None;
     }
-    if pose_or_setting_cue(stripped) || stripped.contains("herself") || stripped.contains("himself")
-    {
+    if pose_or_setting_cue(&stripped.to_ascii_lowercase()) {
         return None;
     }
     if !cleaned.contains("draw ")
@@ -2299,16 +2298,26 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
     trimmed.to_string()
 }
 
+fn cue_word(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == needle)
+}
+
+fn pin_reflexive_activity(lower: &str) -> bool {
+    let reflexive = cue_word(lower, "herself") || cue_word(lower, "himself");
+    if !reflexive {
+        return false;
+    }
+    pose_or_setting_cue(lower) || cue_word(lower, "naked") || lower.contains("fingering")
+}
+
 fn her_pose_follow_up(message: &str) -> bool {
     if chat_or_tool_or_iterate(message) {
         return false;
     }
     let lower = message.trim().to_ascii_lowercase();
-    if lower.contains(" herself")
-        || lower.contains(" himself")
-        || lower.ends_with("herself")
-        || lower.ends_with("himself")
-    {
+    if pin_reflexive_activity(&lower) {
         return true;
     }
     let rest = lower.strip_prefix("her ").map(str::trim).unwrap_or("");
@@ -2387,7 +2396,13 @@ fn pose_or_setting_cue(lower: &str) -> bool {
         "night",
         "city light",
     ];
-    CUES.iter().any(|c| lower.contains(c))
+    CUES.iter().any(|c| {
+        if c.chars().all(|ch| ch.is_ascii_alphabetic()) && c.len() <= 6 {
+            cue_word(lower, c)
+        } else {
+            lower.contains(c)
+        }
+    })
 }
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
