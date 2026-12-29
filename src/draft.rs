@@ -2281,6 +2281,10 @@ pub fn pin_list_value(pins: &[PinHint]) -> Value {
 }
 
 /// Put the session pins on generate args and merge their triggers into the prompt.
+pub fn should_merge_community_shared_tags(prompt: &str) -> bool {
+    !crate::router::looks_like_tag_prompt(&prompt.to_ascii_lowercase())
+}
+
 pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
     let mut out = prompt.to_string();
     if tags.is_empty() {
@@ -4794,6 +4798,16 @@ mod tests {
         assert!(lower.contains("looking at viewer"), "{out}");
         assert!(lower.contains("cowboy shot"), "{out}");
         assert!(!lower.contains("dress"), "{out}");
+    }
+
+    #[test]
+    fn should_merge_community_shared_tags_skips_copied_tag_soup() {
+        assert!(!should_merge_community_shared_tags(
+            "masterpiece, best quality, 1girl, solo, examplechar, grey skin, looking at viewer",
+        ));
+        assert!(should_merge_community_shared_tags(
+            "nude on a rooftop, fingering herself",
+        ));
     }
 
     #[test]

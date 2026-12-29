@@ -2569,7 +2569,12 @@ async fn execute_chat_action(
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
             {
-                let merged = crate::draft::merge_prompt_with_shared_tags(&prompt, &tags);
+                let merge_shared = crate::draft::should_merge_community_shared_tags(&prompt);
+                let merged = if merge_shared {
+                    crate::draft::merge_prompt_with_shared_tags(&prompt, &tags)
+                } else {
+                    prompt
+                };
                 if let Some(obj) = args.as_object_mut() {
                     obj.insert("prompt".into(), json!(merged));
                     let has_neg = obj
@@ -2577,7 +2582,7 @@ async fn execute_chat_action(
                         .and_then(|v| v.as_str())
                         .map(|s| !s.trim().is_empty())
                         .unwrap_or(false);
-                    if !has_neg && !negatives.is_empty() {
+                    if merge_shared && !has_neg && !negatives.is_empty() {
                         obj.insert("negativePrompt".into(), json!(negatives.join(", ")));
                     }
                 }
