@@ -349,11 +349,7 @@ pub fn family_default(base: &str) -> FamilyDefault {
             clip_skip: 2,
         };
     }
-    let label = if b.contains("pony") {
-        "Pony"
-    } else {
-        "SDXL"
-    };
+    let label = if b.contains("pony") { "Pony" } else { "SDXL" };
     FamilyDefault {
         kind: "sdxl",
         label: label.into(),
