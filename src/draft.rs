@@ -2104,30 +2104,28 @@ fn scene_drops_outfit_tags(prompt: &str) -> bool {
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
-/// Stamp extras the request already named. If the request sets dress (nude/naked)
-/// and names none of the extras, keep only the activation token. Otherwise keep
-/// the full dump (default look).
+fn extra_is_appearance(token: &str) -> bool {
+    let t = token.to_ascii_lowercase();
+    t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
+}
+
+/// Activation always. Appearance extras stay. Named wardrobe extras stay;
+/// unmentioned wardrobe drops when the request named a wardrobe extra or is nude/naked.
 pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
     let tokens = pin_trigger_tokens(pin);
     if tokens.is_empty() {
         return tokens;
     }
-    let activation = tokens[0].clone();
     let extras = &tokens[1..];
-    let mentioned: Vec<String> = extras
-        .iter()
-        .filter(|token| phrase_present(prompt, token))
-        .cloned()
-        .collect();
-    if !mentioned.is_empty() {
-        let mut out = vec![activation];
-        out.extend(mentioned);
-        return out;
+    let mentioned = extras.iter().any(|token| phrase_present(prompt, token));
+    let restrict = mentioned || scene_drops_outfit_tags(prompt);
+    let mut out = vec![tokens[0].clone()];
+    for extra in extras {
+        if phrase_present(prompt, extra) || extra_is_appearance(extra) || !restrict {
+            out.push(extra.clone());
+        }
     }
-    if scene_drops_outfit_tags(prompt) {
-        return vec![activation];
-    }
-    tokens
+    out
 }
 
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
@@ -4533,6 +4531,7 @@ mod tests {
         let out = prompt_with_pin_triggers("nude on a rooftop", &[pin]);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
         assert!(!lower.contains("boots"), "{out}");
     }
@@ -4550,6 +4549,7 @@ mod tests {
         let out = prompt_with_pin_triggers("leotard on a rooftop", &[pin]);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
         assert!(lower.contains("leotard"), "{out}");
         assert!(!lower.contains("boots"), "{out}");
     }
