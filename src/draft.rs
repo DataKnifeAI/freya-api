@@ -2258,6 +2258,7 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
         .and_then(|v| v.as_str())
         .map(str::to_string)
     {
+        let prompt = crate::genmeta::strip_a1111_resource_tags(&prompt);
         obj.insert(
             "prompt".into(),
             json!(prompt_with_pin_triggers(&prompt, pins)),
@@ -2517,9 +2518,12 @@ fn pose_or_setting_cue(lower: &str) -> bool {
 
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
-    let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
+    let stripped = crate::genmeta::strip_a1111_resource_tags(message);
+    let scene = fill_pin_subject(&strip_agent_wrappers(&stripped), pins);
     let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
+    let tag_prompt = crate::router::looks_like_tag_prompt(&message.to_ascii_lowercase());
     let skip_lookup = pin_covers_lookup(pins, message, message)
+        || (covering_pin && tag_prompt)
         || (covering_pin
             && pinned_character_pose_turn(message, pins)
             && user_subject_token(message).is_none())
@@ -4732,6 +4736,22 @@ mod tests {
         assert!(lower.contains("full body"), "{out}");
         assert!(!lower.starts_with("examplechar body"), "{out}");
         assert!(!lower.starts_with("example runner body"), "{out}");
+    }
+
+    #[test]
+    fn parse_turn_community_tag_prompt_on_covering_pin_skips_lookup() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, <lora:example-runner:0.8>, examplechar, 1girl, solo, 1boy, grey skin",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        assert!(
+            !parsed.scene.to_ascii_lowercase().contains("<lora:"),
+            "{}",
+            parsed.scene
+        );
     }
 
     #[test]
