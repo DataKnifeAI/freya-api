@@ -204,6 +204,8 @@ pub struct GenerationSettings {
     /// `auto` | `off` | `on` | `prompt-prose` | `prompt-sd`. `off` skips prompt enhance on the next generate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vae: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,6 +226,8 @@ pub struct GenPatch {
     pub quantity: Option<u32>,
     pub enhance: Option<String>,
     pub clear_enhance: bool,
+    pub vae: Option<String>,
+    pub clear_vae: bool,
 }
 
 impl GenPatch {
@@ -244,6 +248,8 @@ impl GenPatch {
             || self.quantity.is_some()
             || self.enhance.is_some()
             || self.clear_enhance
+            || self.vae.is_some()
+            || self.clear_vae
     }
 }
 
@@ -457,6 +463,16 @@ impl GenerationSettings {
         if let Some(n) = patch.quantity {
             self.quantity = Some(clamp_quantity(n));
         }
+        if patch.clear_vae {
+            self.vae = None;
+        } else if let Some(v) = patch.vae.as_deref() {
+            let t = v.trim();
+            self.vae = if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().take(200).collect())
+            };
+        }
         if patch.clear_enhance {
             self.enhance = None;
         } else if let Some(e) = patch.enhance.as_deref() {
@@ -568,6 +584,14 @@ pub fn patch_from_value(v: &Value) -> GenPatch {
             p.negative_prompt = Some(s.clone());
         } else if matches!(raw, Some(Value::Null)) {
             p.negative_prompt = Some(String::new());
+        }
+    }
+    if obj.contains_key("vae") {
+        match obj.get("vae") {
+            Some(Value::Null) => p.clear_vae = true,
+            Some(Value::String(s)) if s.trim().is_empty() => p.clear_vae = true,
+            Some(Value::String(s)) => p.vae = Some(s.clone()),
+            _ => {}
         }
     }
     if obj.get("clearSeed").and_then(|v| v.as_bool()) == Some(true) {

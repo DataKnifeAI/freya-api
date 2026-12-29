@@ -7112,6 +7112,8 @@ pub struct GenerateRequest {
     /// Write request sampling fields into the shared generation store.
     #[serde(default)]
     pub persist_meta: Option<bool>,
+    #[serde(default)]
+    pub vae: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -7543,6 +7545,7 @@ fn image_generate_request(
         sampler: pick_s(&from_args.sampler, &from_text.sampler),
         clip_skip: from_args.clip_skip.or(from_text.clip_skip),
         quantity: from_args.quantity.or(from_text.quantity),
+        vae: pick_s(&from_args.vae, &from_text.vae),
         reuse_meta: Some(reuse),
         persist_meta: Some(persist),
     }
@@ -7559,6 +7562,7 @@ struct PreparedGen {
     quantity: u32,
     source: String,
     source_label: String,
+    vae: Option<String>,
 }
 
 struct SelAsset {
@@ -7772,6 +7776,9 @@ async fn persist_series_settings(state: &AppState, req: &GenerateRequest) {
         if let Some(sz) = req.size.as_deref().and_then(crate::genmeta::clean_size) {
             stored.size = Some(sz);
         }
+        if let Some(v) = req.vae.clone().filter(|s| !s.trim().is_empty()) {
+            stored.vae = Some(v);
+        }
         stored.locked = true;
         stored.source = Some("agent".into());
         stored.source_label = Some("Set from chat".into());
@@ -7903,6 +7910,9 @@ async fn prepare_generation(
     if let Some(sz) = client_size.as_deref().and_then(crate::genmeta::clean_size) {
         working.size = Some(sz);
     }
+    if let Some(v) = req.vae.clone().filter(|s| !s.trim().is_empty()) {
+        working.vae = Some(v);
+    }
 
     if req.persist_meta.unwrap_or(false) && !req.reuse_meta.unwrap_or(false) {
         working.locked = true;
@@ -7940,6 +7950,7 @@ async fn prepare_generation(
             .source_label
             .clone()
             .unwrap_or_else(|| fam_label_fallback(&fam)),
+        vae: working.vae.clone(),
     }
 }
 
@@ -8019,6 +8030,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
     req.steps = Some(prepared.steps);
     req.clip_skip = Some(prepared.clip_skip);
     req.quantity = Some(prepared.quantity);
+    req.vae = prepared.vae.clone();
 
     let backend = req.backend.clone().unwrap_or_else(|| "openrouter".into());
     let (stored_locked, stored_enhance) = {
@@ -8293,6 +8305,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             sampler: req.sampler.clone(),
             clip_skip: req.clip_skip,
             quantity: req.quantity,
+            vae: req.vae.clone(),
         };
         let result = client.generate(&call).await.map_err(ApiError::from)?;
         let images = result
@@ -8567,6 +8580,7 @@ async fn run_motion_generate(
                 sampler: req.sampler.clone(),
                 clip_skip: req.clip_skip,
                 quantity: Some(1),
+                vae: req.vae.clone(),
             };
             match client.generate_gif(&call).await {
                 Ok(result) => {
@@ -10312,6 +10326,7 @@ fn blank_generate_request() -> GenerateRequest {
         quantity: None,
         reuse_meta: None,
         persist_meta: None,
+        vae: None,
     }
 }
 
