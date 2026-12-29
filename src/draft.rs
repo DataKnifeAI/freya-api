@@ -2126,8 +2126,9 @@ fn composition_conflicts(prompt: &str, tag: &str) -> bool {
     let t = tag.to_ascii_lowercase();
     let wants_girl = cue_word(&p, "herself") || cue_word(&p, "1girl") || cue_word(&p, "girl");
     let wants_boy = cue_word(&p, "himself") || cue_word(&p, "1boy") || cue_word(&p, "boy");
-    (t.contains("boy") && wants_girl && !wants_boy)
-        || (t.contains("girl") && wants_boy && !wants_girl)
+    let tag_boy = cue_word(&t, "1boy") || t == "boy";
+    let tag_girl = cue_word(&t, "1girl") || t == "girl";
+    (tag_boy && wants_girl && !wants_boy) || (tag_girl && wants_boy && !wants_girl)
 }
 
 fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
@@ -4723,6 +4724,22 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(!lower.contains("1boy"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_conflicting_girl_on_himself() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, himself, examplechar",
+            &[
+                "1boy".into(),
+                "1girl".into(),
+                "grey skin".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("1boy"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(!lower.contains("1girl"), "{out}");
     }
 
     #[test]
