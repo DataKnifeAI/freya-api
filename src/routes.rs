@@ -2596,11 +2596,17 @@ async fn execute_chat_action(
                 style_ref_from_args(&args),
                 pinned.to_vec(),
             );
+            let mut shown_args = clean_args.clone();
+            if let Some(prompt) = args.get("prompt") {
+                if let Some(obj) = shown_args.as_object_mut() {
+                    obj.insert("prompt".into(), prompt.clone());
+                }
+            }
             match run_generate(state, req).await {
                 Ok(result) => json!({
                     "type": ty,
                     "status": "executed",
-                    "args": args,
+                    "args": shown_args,
                     "result": result
                 }),
                 Err(e) => {
