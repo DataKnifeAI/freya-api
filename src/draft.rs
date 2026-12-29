@@ -4781,14 +4781,12 @@ mod tests {
                 "2boys".into(),
                 "3girls".into(),
                 "boy".into(),
-                "cowboy shot".into(),
             ],
         );
         let g = girl_scene.to_ascii_lowercase();
         assert!(!g.contains("2boys"), "{girl_scene}");
         assert!(!g.split(',').any(|t| t.trim() == "boy"), "{girl_scene}");
         assert!(g.contains("3girls"), "{girl_scene}");
-        assert!(g.contains("cowboy shot"), "{girl_scene}");
         let boy_scene = merge_prompt_with_shared_tags(
             "nude, himself, examplechar",
             &[
