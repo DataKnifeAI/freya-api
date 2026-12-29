@@ -2454,7 +2454,9 @@ pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>
     let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
     let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
     let skip_lookup = pin_covers_lookup(pins, message, message)
-        || (covering_pin && pinned_character_pose_turn(message, pins))
+        || (covering_pin
+            && pinned_character_pose_turn(message, pins)
+            && user_subject_token(message).is_none())
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
             && covering_pin
             && same_subject_follow_up(message));
@@ -4518,6 +4520,13 @@ mod tests {
             None,
         );
         assert_eq!(parsed.lookup, LookupIntent::Skip);
+    }
+
+    #[test]
+    fn parse_turn_named_new_subject_with_pose_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn("a dog standing on a rooftop at night, smiling", &pins, None);
+        assert_eq!(parsed.lookup, LookupIntent::Search);
     }
 
     #[test]
