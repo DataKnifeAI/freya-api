@@ -4730,11 +4730,7 @@ mod tests {
     fn merge_prompt_with_shared_tags_drops_conflicting_girl_on_himself() {
         let out = merge_prompt_with_shared_tags(
             "nude on a rooftop, himself, examplechar",
-            &[
-                "1boy".into(),
-                "1girl".into(),
-                "grey skin".into(),
-            ],
+            &["1boy".into(), "1girl".into(), "grey skin".into()],
         );
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("1boy"), "{out}");
