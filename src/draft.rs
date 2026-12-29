@@ -2012,10 +2012,16 @@ fn has_role_token(hay: &str, needle: &str) -> bool {
 pub fn pin_is_style_or_landscape(pin: &PinHint) -> bool {
     let kind = pin.kind.as_deref().unwrap_or("");
     let name = pin.name.as_str();
-    has_role_token(kind, "style")
-        || has_role_token(kind, "landscape")
-        || has_role_token(name, "style")
-        || has_role_token(name, "landscape")
+    [
+        "style",
+        "landscape",
+        "slider",
+        "detailer",
+        "lightning",
+        "steps",
+    ]
+    .into_iter()
+    .any(|role| has_role_token(kind, role) || has_role_token(name, role))
 }
 
 /// Catalog title before `(`, `~`, or `|`.
@@ -3048,6 +3054,13 @@ mod tests {
         ));
         let stylish = [nameless_pin("stylish girl example", "LORA")];
         assert!(!pin_is_style_or_landscape(&stylish[0]));
+        let tool = [nameless_pin("example 8 steps", "LORA")];
+        assert!(pin_is_style_or_landscape(&tool[0]));
+        assert!(!pin_covers_lookup(
+            &tool,
+            "example runner",
+            "Let's make some images of the example runner running in a race",
+        ));
         assert!(pin_covers_lookup(
             &stylish,
             "stylish girl example",
