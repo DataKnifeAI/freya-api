@@ -7114,6 +7114,8 @@ pub struct GenerateRequest {
     pub persist_meta: Option<bool>,
     #[serde(default)]
     pub vae: Option<String>,
+    #[serde(default)]
+    pub adetailer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -7546,6 +7548,7 @@ fn image_generate_request(
         clip_skip: from_args.clip_skip.or(from_text.clip_skip),
         quantity: from_args.quantity.or(from_text.quantity),
         vae: pick_s(&from_args.vae, &from_text.vae),
+        adetailer: from_args.adetailer.clone().or(from_text.adetailer.clone()),
         reuse_meta: Some(reuse),
         persist_meta: Some(persist),
     }
@@ -7563,6 +7566,7 @@ struct PreparedGen {
     source: String,
     source_label: String,
     vae: Option<String>,
+    adetailer: Option<serde_json::Value>,
 }
 
 struct SelAsset {
@@ -7779,6 +7783,9 @@ async fn persist_series_settings(state: &AppState, req: &GenerateRequest) {
         if let Some(v) = req.vae.clone().filter(|s| !s.trim().is_empty()) {
             stored.vae = Some(v);
         }
+        if let Some(v) = req.adetailer.clone() {
+            stored.adetailer = Some(v);
+        }
         stored.locked = true;
         stored.source = Some("agent".into());
         stored.source_label = Some("Set from chat".into());
@@ -7913,6 +7920,9 @@ async fn prepare_generation(
     if let Some(v) = req.vae.clone().filter(|s| !s.trim().is_empty()) {
         working.vae = Some(v);
     }
+    if let Some(v) = req.adetailer.clone() {
+        working.adetailer = Some(v);
+    }
 
     if req.persist_meta.unwrap_or(false) && !req.reuse_meta.unwrap_or(false) {
         working.locked = true;
@@ -7951,6 +7961,7 @@ async fn prepare_generation(
             .clone()
             .unwrap_or_else(|| fam_label_fallback(&fam)),
         vae: working.vae.clone(),
+        adetailer: working.adetailer.clone(),
     }
 }
 
@@ -8031,6 +8042,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
     req.clip_skip = Some(prepared.clip_skip);
     req.quantity = Some(prepared.quantity);
     req.vae = prepared.vae.clone();
+    req.adetailer = prepared.adetailer.clone();
 
     let backend = req.backend.clone().unwrap_or_else(|| "openrouter".into());
     let (stored_locked, stored_enhance) = {
@@ -8306,6 +8318,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             clip_skip: req.clip_skip,
             quantity: req.quantity,
             vae: req.vae.clone(),
+            adetailer: req.adetailer.clone(),
         };
         let result = client.generate(&call).await.map_err(ApiError::from)?;
         let images = result
@@ -8581,6 +8594,7 @@ async fn run_motion_generate(
                 clip_skip: req.clip_skip,
                 quantity: Some(1),
                 vae: req.vae.clone(),
+                adetailer: req.adetailer.clone(),
             };
             match client.generate_gif(&call).await {
                 Ok(result) => {
@@ -10327,6 +10341,7 @@ fn blank_generate_request() -> GenerateRequest {
         reuse_meta: None,
         persist_meta: None,
         vae: None,
+        adetailer: None,
     }
 }
 

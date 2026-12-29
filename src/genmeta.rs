@@ -206,6 +206,8 @@ pub struct GenerationSettings {
     pub enhance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vae: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adetailer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -228,6 +230,8 @@ pub struct GenPatch {
     pub clear_enhance: bool,
     pub vae: Option<String>,
     pub clear_vae: bool,
+    pub adetailer: Option<serde_json::Value>,
+    pub clear_adetailer: bool,
 }
 
 impl GenPatch {
@@ -250,6 +254,8 @@ impl GenPatch {
             || self.clear_enhance
             || self.vae.is_some()
             || self.clear_vae
+            || self.adetailer.is_some()
+            || self.clear_adetailer
     }
 }
 
@@ -463,6 +469,11 @@ impl GenerationSettings {
         if let Some(n) = patch.quantity {
             self.quantity = Some(clamp_quantity(n));
         }
+        if patch.clear_adetailer {
+            self.adetailer = None;
+        } else if let Some(v) = patch.adetailer.clone() {
+            self.adetailer = if v.is_null() { None } else { Some(v) };
+        }
         if patch.clear_vae {
             self.vae = None;
         } else if let Some(v) = patch.vae.as_deref() {
@@ -584,6 +595,13 @@ pub fn patch_from_value(v: &Value) -> GenPatch {
             p.negative_prompt = Some(s.clone());
         } else if matches!(raw, Some(Value::Null)) {
             p.negative_prompt = Some(String::new());
+        }
+    }
+    if obj.contains_key("adetailer") {
+        match obj.get("adetailer") {
+            Some(Value::Null) => p.clear_adetailer = true,
+            Some(v) => p.adetailer = Some(v.clone()),
+            None => {}
         }
     }
     if obj.contains_key("vae") {
