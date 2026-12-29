@@ -2115,19 +2115,78 @@ fn extra_is_appearance(token: &str) -> bool {
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountGender {
+    Girl,
+    Boy,
+    Other,
+}
+
+/// Danbooru `1girl` / `2boys` / `6+girls` / `girl` / `boy` (`^(?:\d+\+?)?(girl|boy|other)s?$`).
+fn gender_count_kind(tag: &str) -> Option<CountGender> {
+    let t = tag.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let rest = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '+');
+    match rest {
+        "girl" | "girls" => Some(CountGender::Girl),
+        "boy" | "boys" => Some(CountGender::Boy),
+        "other" | "others" => Some(CountGender::Other),
+        _ => None,
+    }
+}
+
 fn extra_is_composition(token: &str) -> bool {
-    let t = token.to_ascii_lowercase();
-    t == "solo"
-        || (t.starts_with('1') && (t.contains("girl") || t.contains("boy") || t.contains("other")))
+    const CAMERA: &[&str] = &[
+        "solo",
+        "looking at viewer",
+        "cowboy shot",
+        "dutch angle",
+        "upper body",
+        "full body",
+        "simple background",
+        "white background",
+        "dynamic pose",
+        "head tilt",
+        "from side",
+        "from behind",
+        "portrait",
+        "standing",
+        "sitting",
+        "smile",
+        "blush",
+        "open mouth",
+        "indoors",
+        "outdoors",
+    ];
+    let t = token.trim().to_ascii_lowercase();
+    t == "solo" || gender_count_kind(&t).is_some() || CAMERA.contains(&t.as_str())
+}
+
+fn prompt_wants_girl_boy(prompt: &str) -> (bool, bool) {
+    let p = prompt.to_ascii_lowercase();
+    let mut girl = cue_word(&p, "herself");
+    let mut boy = cue_word(&p, "himself");
+    for part in p.split(',') {
+        for tok in part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+')) {
+            match gender_count_kind(tok) {
+                Some(CountGender::Girl) => girl = true,
+                Some(CountGender::Boy) => boy = true,
+                _ => {}
+            }
+        }
+    }
+    (girl, boy)
 }
 
 fn composition_conflicts(prompt: &str, tag: &str) -> bool {
-    let p = prompt.to_ascii_lowercase();
-    let t = tag.to_ascii_lowercase();
-    let wants_girl = cue_word(&p, "herself") || cue_word(&p, "1girl") || cue_word(&p, "girl");
-    let wants_boy = cue_word(&p, "himself") || cue_word(&p, "1boy") || cue_word(&p, "boy");
-    (t.contains("boy") && wants_girl && !wants_boy)
-        || (t.contains("girl") && wants_boy && !wants_girl)
+    let (wants_girl, wants_boy) = prompt_wants_girl_boy(prompt);
+    match gender_count_kind(tag) {
+        Some(CountGender::Boy) => wants_girl && !wants_boy,
+        Some(CountGender::Girl) => wants_boy && !wants_girl,
+        _ => false,
+    }
 }
 
 fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
@@ -2233,6 +2292,9 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if tag.is_empty() || phrase_present(&out, tag) {
             continue;
         }
+        if crate::civitai::is_boilerplate_quality_tag(&tag.to_ascii_lowercase()) {
+            continue;
+        }
         if composition_conflicts(&out, tag) {
             continue;
         }
@@ -2258,6 +2320,7 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
         .and_then(|v| v.as_str())
         .map(str::to_string)
     {
+        let prompt = crate::genmeta::strip_a1111_resource_tags(&prompt);
         obj.insert(
             "prompt".into(),
             json!(prompt_with_pin_triggers(&prompt, pins)),
@@ -2515,11 +2578,25 @@ fn pose_or_setting_cue(lower: &str) -> bool {
     })
 }
 
+fn pin_activation_in_text(pins: &[PinHint], text: &str) -> bool {
+    pins.iter().any(|pin| {
+        pin_trigger_tokens(pin)
+            .first()
+            .is_some_and(|token| phrase_present(text, token))
+    })
+}
+
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
-    let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
+    let stripped = crate::genmeta::strip_a1111_resource_tags(message);
+    let scene = fill_pin_subject(&strip_agent_wrappers(&stripped), pins);
     let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
+    let tag_prompt = crate::router::looks_like_tag_prompt(&message.to_ascii_lowercase());
     let skip_lookup = pin_covers_lookup(pins, message, message)
+        || (covering_pin
+            && tag_prompt
+            && pin_activation_in_text(pins, &stripped)
+            && user_subject_token(&stripped).is_none())
         || (covering_pin
             && pinned_character_pose_turn(message, pins)
             && user_subject_token(message).is_none())
@@ -4704,6 +4781,40 @@ mod tests {
     }
 
     #[test]
+    fn merge_prompt_with_shared_tags_keeps_community_camera_tags_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &[
+                "looking at viewer".into(),
+                "cowboy shot".into(),
+                "dress".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("looking at viewer"), "{out}");
+        assert!(lower.contains("cowboy shot"), "{out}");
+        assert!(!lower.contains("dress"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_quality_fluff() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &[
+                "masterpiece".into(),
+                "best quality".into(),
+                "high quality".into(),
+                "looking at viewer".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("looking at viewer"), "{out}");
+        assert!(!lower.contains("masterpiece"), "{out}");
+        assert!(!lower.contains("best quality"), "{out}");
+        assert!(!lower.contains("high quality"), "{out}");
+    }
+
+    #[test]
     fn merge_prompt_with_shared_tags_drops_conflicting_boy_on_herself() {
         let out = merge_prompt_with_shared_tags(
             "nude on a rooftop, fingering herself, examplechar",
@@ -4722,6 +4833,44 @@ mod tests {
     }
 
     #[test]
+    fn merge_prompt_with_shared_tags_drops_conflicting_girl_on_himself() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, himself, examplechar",
+            &["1boy".into(), "1girl".into(), "grey skin".into()],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("1boy"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(!lower.contains("1girl"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_count_variants_and_bare_words() {
+        let girl_scene = merge_prompt_with_shared_tags(
+            "nude, herself, examplechar",
+            &["2boys".into(), "3girls".into(), "boy".into()],
+        );
+        let g = girl_scene.to_ascii_lowercase();
+        assert!(!g.contains("2boys"), "{girl_scene}");
+        assert!(!g.split(',').any(|t| t.trim() == "boy"), "{girl_scene}");
+        assert!(g.contains("3girls"), "{girl_scene}");
+        let boy_scene = merge_prompt_with_shared_tags(
+            "nude, himself, examplechar",
+            &[
+                "2girls".into(),
+                "6+girls".into(),
+                "girl".into(),
+                "1boy".into(),
+            ],
+        );
+        let b = boy_scene.to_ascii_lowercase();
+        assert!(!b.contains("2girls"), "{boy_scene}");
+        assert!(!b.contains("6+girls"), "{boy_scene}");
+        assert!(!b.split(',').any(|t| t.trim() == "girl"), "{boy_scene}");
+        assert!(b.contains("1boy"), "{boy_scene}");
+    }
+
+    #[test]
     fn fill_pin_subject_keeps_full_body_on_reflexive_pose() {
         let pins = vec![example_character_pin()];
         let out = fill_pin_subject(
@@ -4732,6 +4881,56 @@ mod tests {
         assert!(lower.contains("full body"), "{out}");
         assert!(!lower.starts_with("examplechar body"), "{out}");
         assert!(!lower.starts_with("example runner body"), "{out}");
+    }
+
+    #[test]
+    fn parse_turn_community_tag_prompt_on_covering_pin_skips_lookup() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, <lora:example-runner:0.8>, examplechar, 1girl, solo, 1boy, grey skin",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        assert!(
+            !parsed.scene.to_ascii_lowercase().contains("<lora:"),
+            "{}",
+            parsed.scene
+        );
+    }
+
+    #[test]
+    fn parse_turn_tag_prompt_new_example_subject_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, example-red-fox, 1girl, grey skin",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn parse_turn_tag_prompt_without_pin_activation_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, 1girl, solo, grey skin, indoor, bedroom",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn stamp_generate_pins_keeps_loras_after_stripping_a1111_tags() {
+        let pins = vec![example_character_pin()];
+        let mut args = serde_json::json!({
+            "prompt": "masterpiece, <lora:example-runner:0.8>, examplechar, 1girl"
+        });
+        stamp_generate_pins(&mut args, &pins);
+        let prompt = args["prompt"].as_str().unwrap_or("");
+        assert!(!prompt.to_ascii_lowercase().contains("<lora:"), "{prompt}");
+        assert!(args["loras"].as_array().is_some_and(|a| !a.is_empty()));
     }
 
     #[test]

@@ -2538,6 +2538,7 @@ async fn execute_chat_action(
                         "nsfw": allow_nsfw,
                         "count": page.items.len(),
                         "sharedTags": crate::civitai::community_shared_tags_from_items(&page.items),
+                        "sharedNegativeTags": crate::civitai::community_shared_negative_tags_from_items(&page.items),
                         "items": page.items,
                         "nextCursor": page.next_cursor,
                         "nextPage": page.next_page,
@@ -2562,7 +2563,7 @@ async fn execute_chat_action(
                 .trim()
                 .to_string();
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
-            let tags = community_shared_tags_for_pins(state, pinned).await;
+            let (tags, negatives) = community_shared_tags_for_pins(state, pinned).await;
             if let Some(prompt) = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
@@ -2571,6 +2572,14 @@ async fn execute_chat_action(
                 let merged = crate::draft::merge_prompt_with_shared_tags(&prompt, &tags);
                 if let Some(obj) = args.as_object_mut() {
                     obj.insert("prompt".into(), json!(merged));
+                    let has_neg = obj
+                        .get("negativePrompt")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !has_neg && !negatives.is_empty() {
+                        obj.insert("negativePrompt".into(), json!(negatives.join(", ")));
+                    }
                 }
             }
             let stamped_prompt = args
@@ -2596,9 +2605,12 @@ async fn execute_chat_action(
                 style_ref_from_args(&args),
                 pinned.to_vec(),
             );
-            if let Some(prompt) = args.get("prompt") {
-                if let Some(obj) = clean_args.as_object_mut() {
+            if let Some(obj) = clean_args.as_object_mut() {
+                if let Some(prompt) = args.get("prompt") {
                     obj.insert("prompt".into(), prompt.clone());
+                }
+                if let Some(neg) = args.get("negativePrompt") {
+                    obj.insert("negativePrompt".into(), neg.clone());
                 }
             }
             match run_generate(state, req).await {
@@ -9389,11 +9401,14 @@ async fn studio_inventory(state: &AppState) -> crate::civitai::StudioInventory {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn community_shared_tags_for_pins(state: &AppState, pinned: &[LoraIn]) -> Vec<String> {
+async fn community_shared_tags_for_pins(
+    state: &AppState,
+    pinned: &[LoraIn],
+) -> (Vec<String>, Vec<String>) {
     let Some(pin) = pinned.iter().find(|l| {
         l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
     }) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     match load_community_images(
@@ -9409,8 +9424,11 @@ async fn community_shared_tags_for_pins(state: &AppState, pinned: &[LoraIn]) -> 
     )
     .await
     {
-        Ok(page) => crate::civitai::community_shared_tags_from_items(&page.items),
-        Err(_) => Vec::new(),
+        Ok(page) => (
+            crate::civitai::community_shared_tags_from_items(&page.items),
+            crate::civitai::community_shared_negative_tags_from_items(&page.items),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
     }
 }
 
@@ -9556,6 +9574,7 @@ pub async fn civitai_images(
         "nsfw": allow_nsfw,
         "count": page.items.len(),
         "sharedTags": crate::civitai::community_shared_tags_from_items(&page.items),
+                        "sharedNegativeTags": crate::civitai::community_shared_negative_tags_from_items(&page.items),
         "items": page.items,
         "nextCursor": page.next_cursor,
         "nextPage": page.next_page,
