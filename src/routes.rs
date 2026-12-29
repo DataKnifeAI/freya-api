@@ -2554,6 +2554,7 @@ async fn execute_chat_action(
                         "tags": tags,
                         "nsfw": allow_nsfw,
                         "count": page.items.len(),
+                        "sharedTags": crate::civitai::community_shared_tags_from_items(&page.items),
                         "items": page.items,
                         "nextCursor": page.next_cursor,
                         "nextPage": page.next_page,
@@ -9466,6 +9467,9 @@ fn enrich_civitai_images_args(args: &mut Value, pinned: &[LoraIn]) {
     let has_version = json_i64(obj.get("modelVersionId"))
         .filter(|n| *n > 0)
         .is_some();
+    if !obj.contains_key("limit") {
+        obj.insert("limit".into(), json!(12));
+    }
     if has_model && has_version {
         return;
     }
@@ -9526,6 +9530,7 @@ pub async fn civitai_images(
         "tags": tags,
         "nsfw": allow_nsfw,
         "count": page.items.len(),
+        "sharedTags": crate::civitai::community_shared_tags_from_items(&page.items),
         "items": page.items,
         "nextCursor": page.next_cursor,
         "nextPage": page.next_page,
@@ -11357,6 +11362,7 @@ mod route_footer_tests {
         enrich_civitai_images_args(&mut args, &pins);
         assert_eq!(args["modelId"], 1001);
         assert_eq!(args["modelVersionId"], 2002);
+        assert_eq!(args["limit"], 12);
         // Ids already scope the gallery — do not invent a pin-name query filter.
         assert!(args.get("query").is_none());
         // When ids are already set, leave query alone (even if empty).
