@@ -2523,7 +2523,7 @@ pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>
     let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
     let tag_prompt = crate::router::looks_like_tag_prompt(&message.to_ascii_lowercase());
     let skip_lookup = pin_covers_lookup(pins, message, message)
-        || (covering_pin && tag_prompt)
+        || (covering_pin && tag_prompt && user_subject_token(message).is_none())
         || (covering_pin
             && pinned_character_pose_turn(message, pins)
             && user_subject_token(message).is_none())
@@ -4752,6 +4752,17 @@ mod tests {
             "{}",
             parsed.scene
         );
+    }
+
+    #[test]
+    fn parse_turn_tag_prompt_new_example_subject_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, example-red-fox, 1girl, grey skin",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
     }
 
     #[test]
