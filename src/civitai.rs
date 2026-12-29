@@ -542,7 +542,8 @@ impl CivitaiClient {
                 detail.trigger_word = detail
                     .trained_words
                     .as_ref()
-                    .and_then(|w| w.first().cloned())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.join(" || "))
                     .or(detail.trigger_word);
                 if let Some(imgs) = &ver.image_urls {
                     if !imgs.is_empty() {
@@ -1495,7 +1496,11 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
         .and_then(|d| d.as_str())
         .map(strip_html_brief);
 
-    let trigger_word = trained_words.first().cloned();
+    let trigger_word = if trained_words.is_empty() {
+        None
+    } else {
+        Some(trained_words.join(" || "))
+    };
     let stats = if download_count.is_some() || thumbs_up.is_some() {
         Some(CivitaiStats {
             download_count,

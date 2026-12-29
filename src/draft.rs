@@ -2055,7 +2055,7 @@ fn pin_paren_trigger(name: &str) -> Option<String> {
 pub fn pin_trigger_tokens(pin: &PinHint) -> Vec<String> {
     let mut listed = Vec::new();
     if let Some(raw) = pin.trigger_word.as_deref() {
-        for trigger in raw.split(',') {
+        for trigger in raw.replace("||", ",").split(',') {
             let trigger = trigger.trim();
             if !trigger.is_empty() {
                 listed.push(trigger.to_string());
@@ -2109,12 +2109,25 @@ fn extra_is_appearance(token: &str) -> bool {
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
 }
 
-/// Activation always. Appearance extras stay. Named wardrobe extras stay;
-/// unmentioned wardrobe drops when the request named a wardrobe extra or is nude/naked.
-pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
-    let tokens = pin_trigger_tokens(pin);
+fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
+    let Some(raw) = pin.trigger_word.as_deref() else {
+        return Vec::new();
+    };
+    raw.split("||")
+        .map(|slot| {
+            slot.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|slot| !slot.is_empty())
+        .collect()
+}
+
+fn stamp_slot_tokens(tokens: &[String], prompt: &str) -> Vec<String> {
     if tokens.is_empty() {
-        return tokens;
+        return Vec::new();
     }
     let extras = &tokens[1..];
     let mentioned = extras.iter().any(|token| phrase_present(prompt, token));
@@ -2123,6 +2136,26 @@ pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
     for extra in extras {
         if phrase_present(prompt, extra) || extra_is_appearance(extra) || !restrict {
             out.push(extra.clone());
+        }
+    }
+    out
+}
+
+/// Slot 0 is identity/activation (and a single-slot dump). Later trainedWords
+/// slots are outfit/pose packs: keep a slot only when the request named it.
+pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
+    let slots = pin_trigger_slots(pin);
+    if slots.is_empty() {
+        return stamp_slot_tokens(&pin_trigger_tokens(pin), prompt);
+    }
+    let mut out = stamp_slot_tokens(&slots[0], prompt);
+    for slot in slots.iter().skip(1) {
+        if slot.iter().any(|token| phrase_present(prompt, token)) {
+            for token in slot {
+                if !out.iter().any(|have| have.eq_ignore_ascii_case(token)) {
+                    out.push(token.clone());
+                }
+            }
         }
     }
     out
@@ -4569,6 +4602,38 @@ mod tests {
         assert!(lower.contains("examplechar"), "{out}");
         assert!(lower.contains("leotard"), "{out}");
         assert!(lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_named_trained_word_slots() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some(
+                "examplechar, grey skin || examplecasual, leotard, boots || holding staff".into(),
+            ),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let nude = prompt_with_pin_triggers("nude on a rooftop", std::slice::from_ref(&pin));
+        let nude_l = nude.to_ascii_lowercase();
+        assert!(nude_l.contains("examplechar"), "{nude}");
+        assert!(nude_l.contains("grey skin"), "{nude}");
+        assert!(!nude_l.contains("leotard"), "{nude}");
+        assert!(!nude_l.contains("examplecasual"), "{nude}");
+        assert!(!nude_l.contains("holding staff"), "{nude}");
+        let pack =
+            prompt_with_pin_triggers("examplecasual on a rooftop", std::slice::from_ref(&pin));
+        let pack_l = pack.to_ascii_lowercase();
+        assert!(pack_l.contains("examplecasual"), "{pack}");
+        assert!(pack_l.contains("leotard"), "{pack}");
+        assert!(!pack_l.contains("holding staff"), "{pack}");
+        let pose =
+            prompt_with_pin_triggers("holding staff on a rooftop", std::slice::from_ref(&pin));
+        let pose_l = pose.to_ascii_lowercase();
+        assert!(pose_l.contains("holding staff"), "{pose}");
+        assert!(!pose_l.contains("leotard"), "{pose}");
     }
 
     #[test]
