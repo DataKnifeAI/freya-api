@@ -2552,6 +2552,14 @@ fn pose_or_setting_cue(lower: &str) -> bool {
     })
 }
 
+fn pin_activation_in_text(pins: &[PinHint], text: &str) -> bool {
+    pins.iter().any(|pin| {
+        pin_trigger_tokens(pin)
+            .first()
+            .is_some_and(|token| phrase_present(text, token))
+    })
+}
+
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
     let stripped = crate::genmeta::strip_a1111_resource_tags(message);
@@ -2559,7 +2567,10 @@ pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>
     let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
     let tag_prompt = crate::router::looks_like_tag_prompt(&message.to_ascii_lowercase());
     let skip_lookup = pin_covers_lookup(pins, message, message)
-        || (covering_pin && tag_prompt && user_subject_token(&stripped).is_none())
+        || (covering_pin
+            && tag_prompt
+            && pin_activation_in_text(pins, &stripped)
+            && user_subject_token(&stripped).is_none())
         || (covering_pin
             && pinned_character_pose_turn(message, pins)
             && user_subject_token(message).is_none())
@@ -4837,6 +4848,29 @@ mod tests {
             None,
         );
         assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn parse_turn_tag_prompt_without_pin_activation_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, best quality, 1girl, solo, grey skin, indoor, bedroom",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn stamp_generate_pins_keeps_loras_after_stripping_a1111_tags() {
+        let pins = vec![example_character_pin()];
+        let mut args = serde_json::json!({
+            "prompt": "masterpiece, <lora:example-runner:0.8>, examplechar, 1girl"
+        });
+        stamp_generate_pins(&mut args, &pins);
+        let prompt = args["prompt"].as_str().unwrap_or("");
+        assert!(!prompt.to_ascii_lowercase().contains("<lora:"), "{prompt}");
+        assert!(args["loras"].as_array().is_some_and(|a| !a.is_empty()));
     }
 
     #[test]
