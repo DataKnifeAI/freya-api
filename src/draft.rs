@@ -2099,48 +2099,35 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
     })
 }
 
-fn is_outfit_trigger_token(token: &str) -> bool {
-    matches!(
-        token.trim().to_ascii_lowercase().as_str(),
-        "leotard"
-            | "cape"
-            | "hood"
-            | "belt"
-            | "boots"
-            | "dress"
-            | "bikini"
-            | "armor"
-            | "uniform"
-            | "gloves"
-            | "stockings"
-            | "shoes"
-            | "jacket"
-            | "coat"
-            | "hat"
-            | "mask"
-            | "cloak"
-    )
-}
-
 fn scene_drops_outfit_tags(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
-/// Tokens to merge into the generator prompt. First comma item is the activation
-/// word; clothing tags are skipped when the scene is nude/naked.
+/// Stamp extras the request already named. If the request sets dress (nude/naked)
+/// and names none of the extras, keep only the activation token. Otherwise keep
+/// the full dump (default look).
 pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
     let tokens = pin_trigger_tokens(pin);
     if tokens.is_empty() {
         return tokens;
     }
-    let drop_outfit = scene_drops_outfit_tags(prompt);
+    let activation = tokens[0].clone();
+    let extras = &tokens[1..];
+    let mentioned: Vec<String> = extras
+        .iter()
+        .filter(|token| phrase_present(prompt, token))
+        .cloned()
+        .collect();
+    if !mentioned.is_empty() {
+        let mut out = vec![activation];
+        out.extend(mentioned);
+        return out;
+    }
+    if scene_drops_outfit_tags(prompt) {
+        return vec![activation];
+    }
     tokens
-        .into_iter()
-        .enumerate()
-        .filter(|(i, token)| *i == 0 || !(drop_outfit && is_outfit_trigger_token(token)))
-        .map(|(_, token)| token)
-        .collect()
 }
 
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
@@ -4546,9 +4533,42 @@ mod tests {
         let out = prompt_with_pin_triggers("nude on a rooftop", &[pin]);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("examplechar"), "{out}");
-        assert!(lower.contains("grey skin"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
         assert!(!lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_only_extras_named_in_the_request() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("leotard on a rooftop", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("leotard"), "{out}");
+        assert!(!lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_dump_when_request_has_no_wardrobe() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("standing on a rooftop, smiling", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("leotard"), "{out}");
+        assert!(lower.contains("boots"), "{out}");
     }
 
     #[test]
