@@ -4777,11 +4777,7 @@ mod tests {
     fn merge_prompt_with_shared_tags_drops_count_variants_and_bare_words() {
         let girl_scene = merge_prompt_with_shared_tags(
             "nude, herself, examplechar",
-            &[
-                "2boys".into(),
-                "3girls".into(),
-                "boy".into(),
-            ],
+            &["2boys".into(), "3girls".into(), "boy".into()],
         );
         let g = girl_scene.to_ascii_lowercase();
         assert!(!g.contains("2boys"), "{girl_scene}");
