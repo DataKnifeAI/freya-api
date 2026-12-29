@@ -2553,7 +2553,7 @@ async fn execute_chat_action(
             }
         }
         "generate_image" => {
-            let clean_args = action.args.clone();
+            let mut clean_args = action.args.clone();
             let mut args = clean_args.clone();
             let settings_prompt = clean_args
                 .get("prompt")
@@ -2596,9 +2596,8 @@ async fn execute_chat_action(
                 style_ref_from_args(&args),
                 pinned.to_vec(),
             );
-            let mut shown_args = clean_args.clone();
             if let Some(prompt) = args.get("prompt") {
-                if let Some(obj) = shown_args.as_object_mut() {
+                if let Some(obj) = clean_args.as_object_mut() {
                     obj.insert("prompt".into(), prompt.clone());
                 }
             }
@@ -2606,7 +2605,7 @@ async fn execute_chat_action(
                 Ok(result) => json!({
                     "type": ty,
                     "status": "executed",
-                    "args": shown_args,
+                    "args": clean_args,
                     "result": result
                 }),
                 Err(e) => {
