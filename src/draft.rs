@@ -2121,6 +2121,15 @@ fn extra_is_composition(token: &str) -> bool {
         || (t.starts_with('1') && (t.contains("girl") || t.contains("boy") || t.contains("other")))
 }
 
+fn composition_conflicts(prompt: &str, tag: &str) -> bool {
+    let p = prompt.to_ascii_lowercase();
+    let t = tag.to_ascii_lowercase();
+    let wants_girl = cue_word(&p, "herself") || cue_word(&p, "1girl") || cue_word(&p, "girl");
+    let wants_boy = cue_word(&p, "himself") || cue_word(&p, "1boy") || cue_word(&p, "boy");
+    (t.contains("boy") && wants_girl && !wants_boy)
+        || (t.contains("girl") && wants_boy && !wants_girl)
+}
+
 fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
     let Some(raw) = pin.trigger_word.as_deref() else {
         return Vec::new();
@@ -2222,6 +2231,9 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
     for tag in tags {
         let tag = tag.trim();
         if tag.is_empty() || phrase_present(&out, tag) {
+            continue;
+        }
+        if composition_conflicts(&out, tag) {
             continue;
         }
         if restrict && !extra_is_appearance(tag) && !extra_is_composition(tag) {
@@ -2382,11 +2394,12 @@ pub fn fill_pin_subject(scene: &str, pins: &[PinHint]) -> String {
     {
         return trimmed.to_string();
     }
-    if her_pose_follow_up(trimmed) {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("her ") && her_pose_follow_up(trimmed) {
         let rest = trimmed.trim()[4..].trim();
         return format!("{token} {rest}");
     }
-    if scene_only_for_pin(trimmed) {
+    if pin_reflexive_activity(&lower) || scene_only_for_pin(trimmed) {
         if token.is_empty() {
             return trimmed.to_string();
         }
@@ -4688,6 +4701,37 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(lower.contains("1girl"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_conflicting_boy_on_herself() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, fingering herself, examplechar",
+            &[
+                "grey skin".into(),
+                "1girl".into(),
+                "1boy".into(),
+                "leotard".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("1girl"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(!lower.contains("1boy"), "{out}");
+        assert!(!lower.contains("leotard"), "{out}");
+    }
+
+    #[test]
+    fn fill_pin_subject_keeps_full_body_on_reflexive_pose() {
+        let pins = vec![example_character_pin()];
+        let out = fill_pin_subject(
+            "full body, nude, rooftop at night, fingering herself",
+            &pins,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("full body"), "{out}");
+        assert!(!lower.starts_with("examplechar body"), "{out}");
+        assert!(!lower.starts_with("example runner body"), "{out}");
     }
 
     #[test]
