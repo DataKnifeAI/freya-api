@@ -2099,13 +2099,57 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
     })
 }
 
+fn is_outfit_trigger_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "leotard"
+            | "cape"
+            | "hood"
+            | "belt"
+            | "boots"
+            | "dress"
+            | "bikini"
+            | "armor"
+            | "uniform"
+            | "gloves"
+            | "stockings"
+            | "shoes"
+            | "jacket"
+            | "coat"
+            | "hat"
+            | "mask"
+            | "cloak"
+    )
+}
+
+fn scene_drops_outfit_tags(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    cue_word(&lower, "nude") || cue_word(&lower, "naked")
+}
+
+/// Tokens to merge into the generator prompt. First comma item is the activation
+/// word; clothing tags are skipped when the scene is nude/naked.
+pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
+    let tokens = pin_trigger_tokens(pin);
+    if tokens.is_empty() {
+        return tokens;
+    }
+    let drop_outfit = scene_drops_outfit_tags(prompt);
+    tokens
+        .into_iter()
+        .enumerate()
+        .filter(|(i, token)| *i == 0 || !(drop_outfit && is_outfit_trigger_token(token)))
+        .map(|(_, token)| token)
+        .collect()
+}
+
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
     let mut out = fill_pin_subject(prompt, pins);
     if out.is_empty() {
         return out;
     }
     for pin in pins {
-        for trigger in pin_trigger_tokens(pin) {
+        for trigger in pin_stamp_tokens(pin, &out) {
             if phrase_present(&out, &trigger) {
                 continue;
             }
@@ -2408,9 +2452,11 @@ fn pose_or_setting_cue(lower: &str) -> bool {
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
     let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
+    let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
     let skip_lookup = pin_covers_lookup(pins, message, message)
+        || (covering_pin && pinned_character_pose_turn(message, pins))
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
-            && pins.iter().any(|p| !pin_is_style_or_landscape(p))
+            && covering_pin
             && same_subject_follow_up(message));
     TurnParse {
         lookup: if skip_lookup {
@@ -4461,6 +4507,35 @@ mod tests {
         assert!(!scene.contains("5 images"), "{scene}");
         let stamped = generator_prompt(&parsed, &pins);
         assert!(stamped.contains("examplechar"), "{stamped}");
+    }
+
+    #[test]
+    fn parse_turn_covering_pin_pose_skips_lookup() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "full body standing on a rooftop at night, smiling",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_skips_outfit_tags_on_a_nude_scene() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("nude on a rooftop", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(!lower.contains("leotard"), "{out}");
+        assert!(!lower.contains("boots"), "{out}");
     }
 
     #[test]
