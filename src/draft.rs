@@ -822,6 +822,10 @@ pub fn looks_like_delta(message: &str) -> bool {
     if same_subject_follow_up_cue(message) {
         return true;
     }
+    let trimmed = m.trim();
+    if trimmed == "make it" || trimmed == "make the" {
+        return true;
+    }
     if genmeta::wants_reuse(&m) || genmeta::settings_command_only(message) {
         return true;
     }
@@ -2314,6 +2318,24 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
     out
 }
 
+
+fn drop_solo_when_mixed_counts(prompt: &str) -> String {
+    let (wants_girl, wants_boy) = prompt_wants_girl_boy(prompt);
+    if !(wants_girl && wants_boy) {
+        return prompt.to_string();
+    }
+    prompt
+        .split(',')
+        .map(str::trim)
+        .filter(|part| {
+            let t = part.to_ascii_lowercase();
+            t != "solo" && t != "solo focus"
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
     let Some(obj) = args.as_object_mut() else {
         return;
@@ -2325,10 +2347,8 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
         .map(str::to_string)
     {
         let prompt = crate::genmeta::strip_a1111_resource_tags(&prompt);
-        obj.insert(
-            "prompt".into(),
-            json!(prompt_with_pin_triggers(&prompt, pins)),
-        );
+        let prompt = prompt_with_pin_triggers(&prompt, pins);
+        obj.insert("prompt".into(), json!(drop_solo_when_mixed_counts(&prompt)));
     }
     if let Some(goal) = obj.get("goal").and_then(|v| v.as_str()).map(str::to_string) {
         obj.insert("goal".into(), json!(prompt_with_pin_triggers(&goal, pins)));
@@ -3654,6 +3674,9 @@ mod tests {
         };
         assert_eq!(classify("make it night", &d), Flow::Iterate);
         assert_eq!(classify("same settings", &d), Flow::Iterate);
+        assert!(looks_like_delta("make it"));
+        // Bare "make it" is also an obvious still (direct_media_ask) → Generate.
+        // Refine last image sends "another one" (Iterate). This keeps "make it night".
     }
 
     #[test]
@@ -4945,6 +4968,19 @@ mod tests {
         let prompt = args["prompt"].as_str().unwrap_or("");
         assert!(!prompt.to_ascii_lowercase().contains("<lora:"), "{prompt}");
         assert!(args["loras"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+
+    #[test]
+    fn stamp_generate_pins_drops_solo_when_girl_and_boy_counts() {
+        let pins = vec![example_character_pin()];
+        let mut args = serde_json::json!({
+            "prompt": "examplechar, 1girl, solo, grey skin, 1boy, indoors"
+        });
+        stamp_generate_pins(&mut args, &pins);
+        let prompt = args["prompt"].as_str().unwrap_or("").to_ascii_lowercase();
+        assert!(!prompt.split(',').any(|p| p.trim() == "solo"), "{prompt}");
+        assert!(prompt.contains("1girl"), "{prompt}");
+        assert!(prompt.contains("1boy"), "{prompt}");
     }
 
     #[test]
