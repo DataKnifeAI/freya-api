@@ -2292,6 +2292,9 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if tag.is_empty() || phrase_present(&out, tag) {
             continue;
         }
+        if crate::civitai::is_boilerplate_quality_tag(&tag.to_ascii_lowercase()) {
+            continue;
+        }
         if composition_conflicts(&out, tag) {
             continue;
         }
@@ -4791,6 +4794,24 @@ mod tests {
         assert!(lower.contains("looking at viewer"), "{out}");
         assert!(lower.contains("cowboy shot"), "{out}");
         assert!(!lower.contains("dress"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_quality_fluff() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &[
+                "masterpiece".into(),
+                "best quality".into(),
+                "high quality".into(),
+                "looking at viewer".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("looking at viewer"), "{out}");
+        assert!(!lower.contains("masterpiece"), "{out}");
+        assert!(!lower.contains("best quality"), "{out}");
+        assert!(!lower.contains("high quality"), "{out}");
     }
 
     #[test]

@@ -230,6 +230,15 @@ pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String>
     community_shared_prompt_tags(&prompts)
 }
 
+pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.negative_prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
 fn split_community_prompt_tags(prompt: &str) -> Vec<String> {
     prompt
         .split(',')
@@ -238,7 +247,7 @@ fn split_community_prompt_tags(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_boilerplate_quality_tag(tag: &str) -> bool {
+pub fn is_boilerplate_quality_tag(tag: &str) -> bool {
     matches!(
         tag,
         "masterpiece"
@@ -2824,6 +2833,18 @@ mod tests {
         assert!(!tags.contains(&"cape".into()), "{tags:?}");
         assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
         assert!(!tags.contains(&"high quality".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn community_shared_prompt_tags_from_negatives() {
+        let tags = community_shared_prompt_tags(&[
+            "lowres, bad anatomy, jpeg artifacts",
+            "lowres, bad anatomy, worst quality",
+        ]);
+        assert!(tags.contains(&"lowres".into()), "{tags:?}");
+        assert!(tags.contains(&"bad anatomy".into()), "{tags:?}");
+        assert!(!tags.contains(&"worst quality".into()), "{tags:?}");
+        assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
     }
 
     #[test]
