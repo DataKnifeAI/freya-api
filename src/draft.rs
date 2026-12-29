@@ -2138,7 +2138,30 @@ fn gender_count_kind(tag: &str) -> Option<CountGender> {
 }
 
 fn extra_is_composition(token: &str) -> bool {
-    token.eq_ignore_ascii_case("solo") || gender_count_kind(token).is_some()
+    const CAMERA: &[&str] = &[
+        "solo",
+        "looking at viewer",
+        "cowboy shot",
+        "dutch angle",
+        "upper body",
+        "full body",
+        "simple background",
+        "white background",
+        "dynamic pose",
+        "head tilt",
+        "from side",
+        "from behind",
+        "portrait",
+        "standing",
+        "sitting",
+        "smile",
+        "blush",
+        "open mouth",
+        "indoors",
+        "outdoors",
+    ];
+    let t = token.trim().to_ascii_lowercase();
+    t == "solo" || gender_count_kind(&t).is_some() || CAMERA.contains(&t.as_str())
 }
 
 fn prompt_wants_girl_boy(prompt: &str) -> (bool, bool) {
@@ -4752,6 +4775,22 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(lower.contains("1girl"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_keeps_community_camera_tags_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &[
+                "looking at viewer".into(),
+                "cowboy shot".into(),
+                "dress".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("looking at viewer"), "{out}");
+        assert!(lower.contains("cowboy shot"), "{out}");
+        assert!(!lower.contains("dress"), "{out}");
     }
 
     #[test]

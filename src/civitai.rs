@@ -244,10 +244,16 @@ fn is_boilerplate_quality_tag(tag: &str) -> bool {
         "masterpiece"
             | "best quality"
             | "amazing quality"
+            | "high quality"
             | "highres"
             | "absurdres"
             | "very aesthetic"
+            | "very detailed"
             | "newest"
+            | "2d"
+            | "anime coloring"
+            | "anime screencap"
+            | "break"
     ) || tag.starts_with("score_")
 }
 
@@ -2807,15 +2813,17 @@ mod tests {
     #[test]
     fn community_shared_prompt_tags_needs_several_posts() {
         let tags = community_shared_prompt_tags(&[
-            "examplechar, grey skin, leotard, masterpiece",
+            "examplechar, grey skin, leotard, masterpiece, looking at viewer",
             "examplechar, grey skin, cape, best quality",
-            "1girl, examplechar, grey skin, looking at viewer",
+            "1girl, examplechar, grey skin, looking at viewer, high quality",
         ]);
         assert!(tags.contains(&"examplechar".into()), "{tags:?}");
         assert!(tags.contains(&"grey skin".into()), "{tags:?}");
+        assert!(tags.contains(&"looking at viewer".into()), "{tags:?}");
         assert!(!tags.contains(&"leotard".into()), "{tags:?}");
         assert!(!tags.contains(&"cape".into()), "{tags:?}");
         assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
+        assert!(!tags.contains(&"high quality".into()), "{tags:?}");
     }
 
     #[test]
