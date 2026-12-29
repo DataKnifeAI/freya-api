@@ -473,6 +473,7 @@ pub struct GenCall {
     pub sampler: Option<String>,
     pub clip_skip: Option<u32>,
     pub quantity: Option<u32>,
+    pub vae: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +538,9 @@ pub(crate) fn image_generation_body(call: &GenCall) -> Result<Value> {
     }
     if !call.loras.is_empty() {
         body["loraRequest"] = serde_json::to_value(&call.loras)?;
+    }
+    if let Some(v) = call.vae.as_deref().filter(|s| !s.is_empty()) {
+        body["vae"] = Value::String(v.into());
     }
     Ok(body)
 }

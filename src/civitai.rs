@@ -2015,6 +2015,7 @@ fn parse_community_image(
     let cfg = meta.and_then(|m| meta_f64(m, &["cfgscale", "cfg"]));
     let seed = meta.and_then(|m| meta_i64(m, &["seed"]));
     let clip_skip = meta.and_then(|m| meta_u32(m, &["clipskip"]));
+    let vae = community_vae_name(meta.and_then(|m| meta_string(m, &["vae"])));
     let size = meta
         .and_then(|m| meta_string(m, &["size"]))
         .or_else(|| image_size(item));
@@ -2059,6 +2060,7 @@ fn parse_community_image(
         seed,
         clip_skip,
         size,
+        vae,
         url: url.clone(),
         thumbnail_url: url.as_deref().map(civitai_preview_url),
         media_type,
@@ -2073,6 +2075,19 @@ fn parse_community_image(
         checkpoint_different: false,
         missing_resources: Vec::new(),
     })
+}
+
+
+fn community_vae_name(raw: Option<String>) -> Option<String> {
+    let t = raw?.trim().to_string();
+    if t.is_empty() {
+        return None;
+    }
+    let l = t.to_ascii_lowercase();
+    if l == "automatic" || l == "none" || l == "baked vae" {
+        return None;
+    }
+    Some(t)
 }
 
 fn image_generation_meta(item: &Value) -> Option<&Value> {
@@ -2897,6 +2912,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
+                vae: None,
                 url: None,
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -2922,6 +2938,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
+                vae: None,
                 url: None,
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -2964,6 +2981,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
+                vae: None,
                 url: Some("https://image.civitai.com/x/a/original=true/a.jpeg".into()),
                 thumbnail_url: Some("https://image.civitai.com/x/a/width=768/a.jpeg".into()),
                 media_type: Some("image".into()),
@@ -2989,6 +3007,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
+                vae: None,
                 url: Some("https://image.civitai.com/x/a/width=512/a.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -3014,6 +3033,7 @@ mod tests {
                 seed: None,
                 clip_skip: None,
                 size: None,
+                vae: None,
                 url: Some("https://image.civitai.com/x/b/original=true/b.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -3447,6 +3467,7 @@ mod tests {
                         "seed": 3321325136_i64,
                         "clipSkip": 2,
                         "Size": "768x1024",
+                        "VAE": "example-sdxl.vae.safetensors",
                         "Model": "example-checkpoint",
                         "resources": [
                             {"name": "example-lora", "type": "lora", "weight": 1},
@@ -3490,6 +3511,7 @@ mod tests {
         assert_eq!(sfw[0].seed, Some(3321325136));
         assert_eq!(sfw[0].clip_skip, Some(2));
         assert_eq!(sfw[0].size.as_deref(), Some("768x1024"));
+        assert_eq!(sfw[0].vae.as_deref(), Some("example-sdxl.vae.safetensors"));
         assert!(sfw[0]
             .thumbnail_url
             .as_deref()
@@ -4059,6 +4081,8 @@ pub struct CommunityImage {
     pub clip_skip: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vae: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
