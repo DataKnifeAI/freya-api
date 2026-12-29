@@ -2012,10 +2012,16 @@ fn has_role_token(hay: &str, needle: &str) -> bool {
 pub fn pin_is_style_or_landscape(pin: &PinHint) -> bool {
     let kind = pin.kind.as_deref().unwrap_or("");
     let name = pin.name.as_str();
-    has_role_token(kind, "style")
-        || has_role_token(kind, "landscape")
-        || has_role_token(name, "style")
-        || has_role_token(name, "landscape")
+    [
+        "style",
+        "landscape",
+        "slider",
+        "detailer",
+        "lightning",
+        "steps",
+    ]
+    .into_iter()
+    .any(|role| has_role_token(kind, role) || has_role_token(name, role))
 }
 
 /// Catalog title before `(`, `~`, or `|`.
@@ -2055,7 +2061,7 @@ fn pin_paren_trigger(name: &str) -> Option<String> {
 pub fn pin_trigger_tokens(pin: &PinHint) -> Vec<String> {
     let mut listed = Vec::new();
     if let Some(raw) = pin.trigger_word.as_deref() {
-        for trigger in raw.split(',') {
+        for trigger in raw.replace("||", ",").split(',') {
             let trigger = trigger.trim();
             if !trigger.is_empty() {
                 listed.push(trigger.to_string());
@@ -2099,13 +2105,75 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
     })
 }
 
+fn scene_drops_outfit_tags(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    cue_word(&lower, "nude") || cue_word(&lower, "naked")
+}
+
+fn extra_is_appearance(token: &str) -> bool {
+    let t = token.to_ascii_lowercase();
+    t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
+}
+
+fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
+    let Some(raw) = pin.trigger_word.as_deref() else {
+        return Vec::new();
+    };
+    raw.split("||")
+        .map(|slot| {
+            slot.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|slot| !slot.is_empty())
+        .collect()
+}
+
+fn stamp_slot_tokens(tokens: &[String], prompt: &str) -> Vec<String> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let extras = &tokens[1..];
+    let mentioned = extras.iter().any(|token| phrase_present(prompt, token));
+    let restrict = mentioned || scene_drops_outfit_tags(prompt);
+    let mut out = vec![tokens[0].clone()];
+    for extra in extras {
+        if phrase_present(prompt, extra) || extra_is_appearance(extra) || !restrict {
+            out.push(extra.clone());
+        }
+    }
+    out
+}
+
+/// Slot 0 is identity/activation (and a single-slot dump). Later trainedWords
+/// slots are outfit/pose packs: keep a slot only when the request named it.
+pub fn pin_stamp_tokens(pin: &PinHint, prompt: &str) -> Vec<String> {
+    let slots = pin_trigger_slots(pin);
+    if slots.is_empty() {
+        return stamp_slot_tokens(&pin_trigger_tokens(pin), prompt);
+    }
+    let mut out = stamp_slot_tokens(&slots[0], prompt);
+    for slot in slots.iter().skip(1) {
+        if slot.iter().any(|token| phrase_present(prompt, token)) {
+            for token in slot {
+                if !out.iter().any(|have| have.eq_ignore_ascii_case(token)) {
+                    out.push(token.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
     let mut out = fill_pin_subject(prompt, pins);
     if out.is_empty() {
         return out;
     }
     for pin in pins {
-        for trigger in pin_trigger_tokens(pin) {
+        for trigger in pin_stamp_tokens(pin, &out) {
             if phrase_present(&out, &trigger) {
                 continue;
             }
@@ -2408,9 +2476,13 @@ fn pose_or_setting_cue(lower: &str) -> bool {
 /// Split one chat line: lookup/flow facts for the agent, scene for enhance/worker.
 pub fn parse_turn(message: &str, pins: &[PinHint], prior: Option<&GenerateDraft>) -> TurnParse {
     let scene = fill_pin_subject(&strip_agent_wrappers(message), pins);
+    let covering_pin = pins.iter().any(|p| !pin_is_style_or_landscape(p));
     let skip_lookup = pin_covers_lookup(pins, message, message)
+        || (covering_pin
+            && pinned_character_pose_turn(message, pins)
+            && user_subject_token(message).is_none())
         || (prior.and_then(|d| d.last_artifact_id.as_ref()).is_some()
-            && pins.iter().any(|p| !pin_is_style_or_landscape(p))
+            && covering_pin
             && same_subject_follow_up(message));
     TurnParse {
         lookup: if skip_lookup {
@@ -2982,6 +3054,13 @@ mod tests {
         ));
         let stylish = [nameless_pin("stylish girl example", "LORA")];
         assert!(!pin_is_style_or_landscape(&stylish[0]));
+        let tool = [nameless_pin("example 8 steps", "LORA")];
+        assert!(pin_is_style_or_landscape(&tool[0]));
+        assert!(!pin_covers_lookup(
+            &tool,
+            "example runner",
+            "Let's make some images of the example runner running in a race",
+        ));
         assert!(pin_covers_lookup(
             &stylish,
             "stylish girl example",
@@ -4461,6 +4540,113 @@ mod tests {
         assert!(!scene.contains("5 images"), "{scene}");
         let stamped = generator_prompt(&parsed, &pins);
         assert!(stamped.contains("examplechar"), "{stamped}");
+    }
+
+    #[test]
+    fn parse_turn_covering_pin_pose_skips_lookup() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "full body standing on a rooftop at night, smiling",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+    }
+
+    #[test]
+    fn parse_turn_named_new_subject_with_pose_still_looks_up() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "example-red-fox standing on a rooftop at night, smiling",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Search);
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_skips_outfit_tags_on_a_nude_scene() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("nude on a rooftop", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(!lower.contains("leotard"), "{out}");
+        assert!(!lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_only_extras_named_in_the_request() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("leotard on a rooftop", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(lower.contains("leotard"), "{out}");
+        assert!(!lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_dump_when_request_has_no_wardrobe() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let out = prompt_with_pin_triggers("standing on a rooftop, smiling", &[pin]);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("examplechar"), "{out}");
+        assert!(lower.contains("leotard"), "{out}");
+        assert!(lower.contains("boots"), "{out}");
+    }
+
+    #[test]
+    fn prompt_with_pin_triggers_keeps_named_trained_word_slots() {
+        let pin = PinHint {
+            name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
+            scale: 1.0,
+            path: Some("loras/example-runner.safetensors".into()),
+            trigger_word: Some(
+                "examplechar, grey skin || examplecasual, leotard, boots || holding staff".into(),
+            ),
+            subject: Some("example runner".into()),
+            kind: Some("LORA".into()),
+        };
+        let nude = prompt_with_pin_triggers("nude on a rooftop", std::slice::from_ref(&pin));
+        let nude_l = nude.to_ascii_lowercase();
+        assert!(nude_l.contains("examplechar"), "{nude}");
+        assert!(nude_l.contains("grey skin"), "{nude}");
+        assert!(!nude_l.contains("leotard"), "{nude}");
+        assert!(!nude_l.contains("examplecasual"), "{nude}");
+        assert!(!nude_l.contains("holding staff"), "{nude}");
+        let pack =
+            prompt_with_pin_triggers("examplecasual on a rooftop", std::slice::from_ref(&pin));
+        let pack_l = pack.to_ascii_lowercase();
+        assert!(pack_l.contains("examplecasual"), "{pack}");
+        assert!(pack_l.contains("leotard"), "{pack}");
+        assert!(!pack_l.contains("holding staff"), "{pack}");
+        let pose =
+            prompt_with_pin_triggers("holding staff on a rooftop", std::slice::from_ref(&pin));
+        let pose_l = pose.to_ascii_lowercase();
+        assert!(pose_l.contains("holding staff"), "{pose}");
+        assert!(!pose_l.contains("leotard"), "{pose}");
     }
 
     #[test]

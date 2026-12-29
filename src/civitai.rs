@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 /// Installable weight types Freya surfaces by default (not every Civitai ModelType).
@@ -176,6 +176,57 @@ pub struct CommunityImagesFilter<'a> {
 /// First page is about 20. Civitai accepts up to 200; keep a smaller ceiling.
 /// Also the max for Freya's `/v1/civitai/search` result cap (`freya.civitaiSearchLimit`).
 const COMMUNITY_IMAGE_LIMIT_MAX: u32 = 100;
+
+/// Tags that appear in at least two community prompts (one prompt: keep its tags).
+/// Skips generic quality tokens so the rest can be used as trigger/identity extras.
+pub fn community_shared_prompt_tags(prompts: &[&str]) -> Vec<String> {
+    if prompts.is_empty() {
+        return Vec::new();
+    }
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for prompt in prompts {
+        let mut seen = HashSet::new();
+        for tag in split_community_prompt_tags(prompt) {
+            if seen.insert(tag.clone()) {
+                *freq.entry(tag).or_default() += 1;
+            }
+        }
+    }
+    let min = if prompts.len() >= 2 { 2 } else { 1 };
+    let mut tags: Vec<(String, usize)> = freq.into_iter().filter(|(_, n)| *n >= min).collect();
+    tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    tags.into_iter().take(24).map(|(t, _)| t).collect()
+}
+
+pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+fn split_community_prompt_tags(prompt: &str) -> Vec<String> {
+    prompt
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty() && !is_boilerplate_quality_tag(t))
+        .collect()
+}
+
+fn is_boilerplate_quality_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "masterpiece"
+            | "best quality"
+            | "amazing quality"
+            | "highres"
+            | "absurdres"
+            | "very aesthetic"
+            | "newest"
+    ) || tag.starts_with("score_")
+}
 
 /// Optional filters for paged Civitai model search.
 pub struct ModelsSearchParams<'a> {
@@ -491,7 +542,8 @@ impl CivitaiClient {
                 detail.trigger_word = detail
                     .trained_words
                     .as_ref()
-                    .and_then(|w| w.first().cloned())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.join(" || "))
                     .or(detail.trigger_word);
                 if let Some(imgs) = &ver.image_urls {
                     if !imgs.is_empty() {
@@ -1444,7 +1496,11 @@ fn parse_model_card(item: &Value, detailed: bool) -> CivitaiModelCard {
         .and_then(|d| d.as_str())
         .map(strip_html_brief);
 
-    let trigger_word = trained_words.first().cloned();
+    let trigger_word = if trained_words.is_empty() {
+        None
+    } else {
+        Some(trained_words.join(" || "))
+    };
     let stats = if download_count.is_some() || thumbs_up.is_some() {
         Some(CivitaiStats {
             download_count,
@@ -2723,6 +2779,20 @@ mod tests {
         assert!(!is_civitai_model_missing(
             "already installed at loras/x.safetensors"
         ));
+    }
+
+    #[test]
+    fn community_shared_prompt_tags_needs_several_posts() {
+        let tags = community_shared_prompt_tags(&[
+            "examplechar, grey skin, leotard, masterpiece",
+            "examplechar, grey skin, cape, best quality",
+            "1girl, examplechar, grey skin, looking at viewer",
+        ]);
+        assert!(tags.contains(&"examplechar".into()), "{tags:?}");
+        assert!(tags.contains(&"grey skin".into()), "{tags:?}");
+        assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+        assert!(!tags.contains(&"cape".into()), "{tags:?}");
+        assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
     }
 
     #[test]
