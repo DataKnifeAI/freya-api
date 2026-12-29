@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
@@ -2016,6 +2016,7 @@ fn parse_community_image(
     let seed = meta.and_then(|m| meta_i64(m, &["seed"]));
     let clip_skip = meta.and_then(|m| meta_u32(m, &["clipskip"]));
     let vae = community_vae_name(meta.and_then(|m| meta_string(m, &["vae"])));
+    let adetailer = meta.and_then(parse_adetailer);
     let size = meta
         .and_then(|m| meta_string(m, &["size"]))
         .or_else(|| image_size(item));
@@ -2061,6 +2062,7 @@ fn parse_community_image(
         clip_skip,
         size,
         vae,
+        adetailer,
         url: url.clone(),
         thumbnail_url: url.as_deref().map(civitai_preview_url),
         media_type,
@@ -2077,6 +2079,36 @@ fn parse_community_image(
     })
 }
 
+fn parse_adetailer(meta: &Value) -> Option<Value> {
+    let model = meta_string(meta, &["adetailermodel"])?;
+    if model.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), Value::String(model));
+    if let Some(n) = meta_f64(meta, &["adetailerconfidence"]) {
+        obj.insert("confidence".into(), json!(n));
+    }
+    if let Some(n) = meta_f64(meta, &["adetailerdenoisingstrength"]) {
+        obj.insert("denoising".into(), json!(n));
+    }
+    if let Some(n) = meta_u32(meta, &["adetailermaskblur"]) {
+        obj.insert("maskBlur".into(), json!(n));
+    }
+    if let Some(n) = meta_u32(meta, &["adetailerdilateerode"]) {
+        obj.insert("dilate".into(), json!(n));
+    }
+    if let Some(n) = meta_u32(meta, &["adetailerinpaintpadding"]) {
+        obj.insert("padding".into(), json!(n));
+    }
+    if let Some(s) = meta_string(meta, &["adetailerinpaintonlymasked"]) {
+        obj.insert(
+            "onlyMasked".into(),
+            Value::Bool(s.eq_ignore_ascii_case("true") || s == "1"),
+        );
+    }
+    Some(Value::Object(obj))
+}
 
 fn community_vae_name(raw: Option<String>) -> Option<String> {
     let t = raw?.trim().to_string();
@@ -2913,6 +2945,7 @@ mod tests {
                 clip_skip: None,
                 size: None,
                 vae: None,
+                adetailer: None,
                 url: None,
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -2939,6 +2972,7 @@ mod tests {
                 clip_skip: None,
                 size: None,
                 vae: None,
+                adetailer: None,
                 url: None,
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -2982,6 +3016,7 @@ mod tests {
                 clip_skip: None,
                 size: None,
                 vae: None,
+                adetailer: None,
                 url: Some("https://image.civitai.com/x/a/original=true/a.jpeg".into()),
                 thumbnail_url: Some("https://image.civitai.com/x/a/width=768/a.jpeg".into()),
                 media_type: Some("image".into()),
@@ -3008,6 +3043,7 @@ mod tests {
                 clip_skip: None,
                 size: None,
                 vae: None,
+                adetailer: None,
                 url: Some("https://image.civitai.com/x/a/width=512/a.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -3034,6 +3070,7 @@ mod tests {
                 clip_skip: None,
                 size: None,
                 vae: None,
+                adetailer: None,
                 url: Some("https://image.civitai.com/x/b/original=true/b.jpeg".into()),
                 thumbnail_url: None,
                 media_type: Some("image".into()),
@@ -3468,6 +3505,9 @@ mod tests {
                         "clipSkip": 2,
                         "Size": "768x1024",
                         "VAE": "example-sdxl.vae.safetensors",
+                        "ADetailer model": "face_yolov8n.pt",
+                        "ADetailer denoising strength": 0.4,
+                        "ADetailer confidence": 0.3,
                         "Model": "example-checkpoint",
                         "resources": [
                             {"name": "example-lora", "type": "lora", "weight": 1},
@@ -3512,6 +3552,14 @@ mod tests {
         assert_eq!(sfw[0].clip_skip, Some(2));
         assert_eq!(sfw[0].size.as_deref(), Some("768x1024"));
         assert_eq!(sfw[0].vae.as_deref(), Some("example-sdxl.vae.safetensors"));
+        assert_eq!(
+            sfw[0]
+                .adetailer
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("face_yolov8n.pt")
+        );
         assert!(sfw[0]
             .thumbnail_url
             .as_deref()
@@ -4083,6 +4131,8 @@ pub struct CommunityImage {
     pub size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vae: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adetailer: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

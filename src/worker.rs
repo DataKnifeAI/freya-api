@@ -474,6 +474,7 @@ pub struct GenCall {
     pub clip_skip: Option<u32>,
     pub quantity: Option<u32>,
     pub vae: Option<String>,
+    pub adetailer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +542,9 @@ pub(crate) fn image_generation_body(call: &GenCall) -> Result<Value> {
     }
     if let Some(v) = call.vae.as_deref().filter(|s| !s.is_empty()) {
         body["vae"] = Value::String(v.into());
+    }
+    if let Some(v) = call.adetailer.clone() {
+        body["adetailer"] = v;
     }
     Ok(body)
 }
