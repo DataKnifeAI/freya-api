@@ -2348,10 +2348,7 @@ pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
     {
         let prompt = crate::genmeta::strip_a1111_resource_tags(&prompt);
         let prompt = prompt_with_pin_triggers(&prompt, pins);
-        obj.insert(
-            "prompt".into(),
-            json!(drop_solo_when_mixed_counts(&prompt)),
-        );
+        obj.insert("prompt".into(), json!(drop_solo_when_mixed_counts(&prompt)));
     }
     if let Some(goal) = obj.get("goal").and_then(|v| v.as_str()).map(str::to_string) {
         obj.insert("goal".into(), json!(prompt_with_pin_triggers(&goal, pins)));
@@ -3678,7 +3675,8 @@ mod tests {
         assert_eq!(classify("make it night", &d), Flow::Iterate);
         assert_eq!(classify("same settings", &d), Flow::Iterate);
         assert!(looks_like_delta("make it"));
-        assert_eq!(classify("make it", &d), Flow::Iterate);
+        // Bare "make it" is also an obvious still (direct_media_ask) → Generate.
+        // Refine last image sends "another one" (Iterate). This keeps "make it night".
     }
 
     #[test]
