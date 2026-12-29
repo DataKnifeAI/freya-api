@@ -3,7 +3,8 @@
 //! Guidance comes from the selected Civitai version's example-image `meta`
 //! (the first image that has steps or a sampler). LoRA versions are preferred
 //! over the checkpoint. When that meta is missing, one family row applies:
-//! Illustrious, Pony, and SDXL share Euler a / cfg 7 / 28 steps / clip skip 2;
+//! Illustrious community baseline: Euler a / cfg 5 / 25 steps / clip skip 2;
+//! Pony and SDXL stay Euler a / cfg 7 / 28 steps / clip skip 2;
 //! SD 1.5 uses Euler a / cfg 7 / 20 steps / clip skip 1.
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -338,14 +339,20 @@ pub fn family_default(base: &str) -> FamilyDefault {
             clip_skip: 1,
         };
     }
-    let label = if b.contains("illustrious") {
-        "Illustrious"
-    } else if b.contains("pony") {
+    if b.contains("illustrious") {
+        return FamilyDefault {
+            kind: "sdxl",
+            label: "Illustrious".into(),
+            sampler: "Euler a",
+            cfg: 5.0,
+            steps: 25,
+            clip_skip: 2,
+        };
+    }
+    let label = if b.contains("pony") {
         "Pony"
-    } else if b.contains("sdxl") || b.contains("xl") {
-        "SDXL"
     } else {
-        "Illustrious/Pony/SDXL"
+        "SDXL"
     };
     FamilyDefault {
         kind: "sdxl",
@@ -1287,10 +1294,11 @@ mod tests {
     fn family_rows_are_small() {
         let xl = family_default("Illustrious");
         assert_eq!(xl.sampler, "Euler a");
-        assert_eq!(xl.cfg, 7.0);
-        assert_eq!(xl.steps, 28);
+        assert_eq!(xl.cfg, 5.0);
+        assert_eq!(xl.steps, 25);
         assert_eq!(xl.clip_skip, 2);
         assert_eq!(family_default("Pony").steps, 28);
+        assert_eq!(family_default("Pony").cfg, 7.0);
         assert_eq!(family_default("SDXL 1.0").steps, 28);
         assert_eq!(family_default("").steps, 28);
         let sd = family_default("SD 1.5");
@@ -1462,7 +1470,7 @@ mod tests {
             "family:illustrious",
         );
         assert!(!s.locked);
-        assert_eq!(s.steps, Some(28));
+        assert_eq!(s.steps, Some(25));
         let patch = patch_from_value(&json!({
             "steps": 40,
             "seed": null,
@@ -1472,7 +1480,7 @@ mod tests {
         s.apply_patch(&patch, "user", true);
         assert!(s.locked);
         assert_eq!(s.steps, Some(40));
-        assert_eq!(s.cfg, Some(7.0));
+        assert_eq!(s.cfg, Some(5.0));
         assert!(s.seed.is_none());
         assert_eq!(s.negative_prompt.as_deref(), Some("watermark"));
         assert_eq!(s.source.as_deref(), Some("user"));
