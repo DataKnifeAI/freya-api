@@ -1155,24 +1155,7 @@ fn hydrate_pin_hints(loras: &mut [LoraIn], session: Option<&Value>) {
             continue;
         };
         if lora.trigger_word.as_deref().unwrap_or("").trim().is_empty() {
-            lora.trigger_word = card
-                .get("triggerWord")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    card.get("trainedWords")
-                        .and_then(|v| v.as_array())
-                        .and_then(|words| {
-                            words.iter().find_map(|word| {
-                                word.as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                            })
-                        })
-                });
+            lora.trigger_word = crate::civitai::trigger_word_from_card(card);
         }
         if lora.subject.as_deref().unwrap_or("").trim().is_empty() {
             lora.subject = card
@@ -2570,7 +2553,7 @@ async fn execute_chat_action(
             }
         }
         "generate_image" => {
-            let clean_args = action.args.clone();
+            let mut clean_args = action.args.clone();
             let mut args = clean_args.clone();
             let settings_prompt = clean_args
                 .get("prompt")
@@ -2579,6 +2562,17 @@ async fn execute_chat_action(
                 .trim()
                 .to_string();
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
+            let tags = community_shared_tags_for_pins(state, pinned).await;
+            if let Some(prompt) = args
+                .get("prompt")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+            {
+                let merged = crate::draft::merge_prompt_with_shared_tags(&prompt, &tags);
+                if let Some(obj) = args.as_object_mut() {
+                    obj.insert("prompt".into(), json!(merged));
+                }
+            }
             let stamped_prompt = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
@@ -2602,6 +2596,11 @@ async fn execute_chat_action(
                 style_ref_from_args(&args),
                 pinned.to_vec(),
             );
+            if let Some(prompt) = args.get("prompt") {
+                if let Some(obj) = clean_args.as_object_mut() {
+                    obj.insert("prompt".into(), prompt.clone());
+                }
+            }
             match run_generate(state, req).await {
                 Ok(result) => json!({
                     "type": ty,
@@ -9386,6 +9385,32 @@ async fn studio_inventory(state: &AppState) -> crate::civitai::StudioInventory {
         installed,
         current_base,
         base_known: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn community_shared_tags_for_pins(state: &AppState, pinned: &[LoraIn]) -> Vec<String> {
+    let Some(pin) = pinned.iter().find(|l| {
+        l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
+    }) else {
+        return Vec::new();
+    };
+    let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
+    match load_community_images(
+        state,
+        pin.model_id.filter(|n| *n > 0),
+        pin.version_id.filter(|n| *n > 0),
+        allow_nsfw,
+        12,
+        None,
+        None,
+        None,
+        &[],
+    )
+    .await
+    {
+        Ok(page) => crate::civitai::community_shared_tags_from_items(&page.items),
+        Err(_) => Vec::new(),
     }
 }
 

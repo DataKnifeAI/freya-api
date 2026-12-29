@@ -2115,6 +2115,12 @@ fn extra_is_appearance(token: &str) -> bool {
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
 }
 
+fn extra_is_composition(token: &str) -> bool {
+    let t = token.to_ascii_lowercase();
+    t == "solo"
+        || (t.starts_with('1') && (t.contains("girl") || t.contains("boy") || t.contains("other")))
+}
+
 fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
     let Some(raw) = pin.trigger_word.as_deref() else {
         return Vec::new();
@@ -2207,6 +2213,29 @@ pub fn pin_list_value(pins: &[PinHint]) -> Value {
 }
 
 /// Put the session pins on generate args and merge their triggers into the prompt.
+pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
+    let mut out = prompt.to_string();
+    if tags.is_empty() {
+        return out;
+    }
+    let restrict = scene_drops_outfit_tags(prompt);
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty() || phrase_present(&out, tag) {
+            continue;
+        }
+        if restrict && !extra_is_appearance(tag) && !extra_is_composition(tag) {
+            continue;
+        }
+        if out.is_empty() {
+            out = tag.to_string();
+        } else {
+            out = format!("{out}, {tag}");
+        }
+    }
+    out
+}
+
 pub fn stamp_generate_pins(args: &mut Value, pins: &[PinHint]) {
     let Some(obj) = args.as_object_mut() else {
         return;
@@ -4647,6 +4676,18 @@ mod tests {
         let pose_l = pose.to_ascii_lowercase();
         assert!(pose_l.contains("holding staff"), "{pose}");
         assert!(!pose_l.contains("leotard"), "{pose}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_keeps_identity_drops_outfit_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &["grey skin".into(), "leotard".into(), "1girl".into()],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("grey skin"), "{out}");
+        assert!(lower.contains("1girl"), "{out}");
+        assert!(!lower.contains("leotard"), "{out}");
     }
 
     #[test]
