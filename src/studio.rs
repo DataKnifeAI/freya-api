@@ -299,13 +299,20 @@ pub fn sanitize_card(card: &Value, pin: bool) -> Result<Value, String> {
         }
     }
     if !out.contains_key("triggerWord") {
-        if let Some(word) = out
+        if let Some(joined) = out
             .get("trainedWords")
             .and_then(|v| v.as_array())
-            .and_then(|words| words.first())
-            .and_then(|v| v.as_str())
+            .and_then(|words| {
+                let kept: Vec<&str> = words
+                    .iter()
+                    .filter_map(|w| w.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!kept.is_empty()).then(|| kept.join(" || "))
+            })
         {
-            out.insert("triggerWord".into(), json!(word));
+            out.insert("triggerWord".into(), json!(joined));
         }
     }
     if !out.contains_key("scale") && pin {

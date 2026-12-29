@@ -198,6 +198,29 @@ pub fn community_shared_prompt_tags(prompts: &[&str]) -> Vec<String> {
     tags.into_iter().take(24).map(|(t, _)| t).collect()
 }
 
+pub fn trigger_word_from_card(card: &Value) -> Option<String> {
+    let words: Vec<String> = card
+        .get("trainedWords")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|w| w.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !words.is_empty() {
+        return Some(words.join(" || "));
+    }
+    card.get("triggerWord")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
     let prompts: Vec<&str> = items
         .iter()
@@ -2793,6 +2816,20 @@ mod tests {
         assert!(!tags.contains(&"leotard".into()), "{tags:?}");
         assert!(!tags.contains(&"cape".into()), "{tags:?}");
         assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn trigger_word_from_card_joins_trained_word_slots() {
+        let card = json!({
+            "triggerWord": "examplechar, grey skin",
+            "trainedWords": [
+                "examplechar, grey skin",
+                "examplecasual, leotard, boots"
+            ]
+        });
+        let joined = trigger_word_from_card(&card).expect("slots");
+        assert!(joined.contains("||"), "{joined}");
+        assert!(joined.contains("examplecasual"), "{joined}");
     }
 
     #[test]
