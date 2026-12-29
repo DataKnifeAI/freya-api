@@ -4525,7 +4525,7 @@ mod tests {
     #[test]
     fn parse_turn_named_new_subject_with_pose_still_looks_up() {
         let pins = vec![example_character_pin()];
-        let parsed = parse_turn("a dog standing on a rooftop at night, smiling", &pins, None);
+        let parsed = parse_turn("example-red-fox standing on a rooftop at night, smiling", &pins, None);
         assert_eq!(parsed.lookup, LookupIntent::Search);
     }
 
