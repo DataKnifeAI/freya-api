@@ -2115,20 +2115,55 @@ fn extra_is_appearance(token: &str) -> bool {
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountGender {
+    Girl,
+    Boy,
+    Other,
+}
+
+/// Danbooru `1girl` / `2boys` / `6+girls` / `girl` / `boy` (`^(?:\d+\+?)?(girl|boy|other)s?$`).
+fn gender_count_kind(tag: &str) -> Option<CountGender> {
+    let t = tag.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let rest = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '+');
+    match rest {
+        "girl" | "girls" => Some(CountGender::Girl),
+        "boy" | "boys" => Some(CountGender::Boy),
+        "other" | "others" => Some(CountGender::Other),
+        _ => None,
+    }
+}
+
 fn extra_is_composition(token: &str) -> bool {
-    let t = token.to_ascii_lowercase();
-    t == "solo"
-        || (t.starts_with('1') && (t.contains("girl") || t.contains("boy") || t.contains("other")))
+    token.eq_ignore_ascii_case("solo") || gender_count_kind(token).is_some()
+}
+
+fn prompt_wants_girl_boy(prompt: &str) -> (bool, bool) {
+    let p = prompt.to_ascii_lowercase();
+    let mut girl = cue_word(&p, "herself");
+    let mut boy = cue_word(&p, "himself");
+    for part in p.split(',') {
+        for tok in part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+')) {
+            match gender_count_kind(tok) {
+                Some(CountGender::Girl) => girl = true,
+                Some(CountGender::Boy) => boy = true,
+                _ => {}
+            }
+        }
+    }
+    (girl, boy)
 }
 
 fn composition_conflicts(prompt: &str, tag: &str) -> bool {
-    let p = prompt.to_ascii_lowercase();
-    let t = tag.to_ascii_lowercase();
-    let wants_girl = cue_word(&p, "herself") || cue_word(&p, "1girl") || cue_word(&p, "girl");
-    let wants_boy = cue_word(&p, "himself") || cue_word(&p, "1boy") || cue_word(&p, "boy");
-    let tag_boy = cue_word(&t, "1boy") || t == "boy";
-    let tag_girl = cue_word(&t, "1girl") || t == "girl";
-    (tag_boy && wants_girl && !wants_boy) || (tag_girl && wants_boy && !wants_girl)
+    let (wants_girl, wants_boy) = prompt_wants_girl_boy(prompt);
+    match gender_count_kind(tag) {
+        Some(CountGender::Boy) => wants_girl && !wants_boy,
+        Some(CountGender::Girl) => wants_boy && !wants_girl,
+        _ => false,
+    }
 }
 
 fn pin_trigger_slots(pin: &PinHint) -> Vec<Vec<String>> {
@@ -4736,6 +4771,38 @@ mod tests {
         assert!(lower.contains("1boy"), "{out}");
         assert!(lower.contains("grey skin"), "{out}");
         assert!(!lower.contains("1girl"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_count_variants_and_bare_words() {
+        let girl_scene = merge_prompt_with_shared_tags(
+            "nude, herself, examplechar",
+            &[
+                "2boys".into(),
+                "3girls".into(),
+                "boy".into(),
+                "cowboy shot".into(),
+            ],
+        );
+        let g = girl_scene.to_ascii_lowercase();
+        assert!(!g.contains("2boys"), "{girl_scene}");
+        assert!(!g.split(',').any(|t| t.trim() == "boy"), "{girl_scene}");
+        assert!(g.contains("3girls"), "{girl_scene}");
+        assert!(g.contains("cowboy shot"), "{girl_scene}");
+        let boy_scene = merge_prompt_with_shared_tags(
+            "nude, himself, examplechar",
+            &[
+                "2girls".into(),
+                "6+girls".into(),
+                "girl".into(),
+                "1boy".into(),
+            ],
+        );
+        let b = boy_scene.to_ascii_lowercase();
+        assert!(!b.contains("2girls"), "{boy_scene}");
+        assert!(!b.contains("6+girls"), "{boy_scene}");
+        assert!(!b.split(',').any(|t| t.trim() == "girl"), "{boy_scene}");
+        assert!(b.contains("1boy"), "{boy_scene}");
     }
 
     #[test]
