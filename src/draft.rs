@@ -5054,10 +5054,8 @@ mod tests {
 
     #[test]
     fn merge_prompt_with_shared_tags_preserves_anatomy_order_on_nude() {
-        let out = merge_prompt_with_shared_tags(
-            "nude, 1girl, solo",
-            &["navel".into(), "nipples".into()],
-        );
+        let out =
+            merge_prompt_with_shared_tags("nude, 1girl, solo", &["navel".into(), "nipples".into()]);
         let lower = out.to_ascii_lowercase();
         let navel_at = lower.find("navel").expect(&out);
         let nipples_at = lower.find("nipples").expect(&out);
