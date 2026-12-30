@@ -2219,7 +2219,11 @@ fn extra_is_identity(token: &str) -> bool {
 fn pull_identity_forward(clause: &str, kept: &str) -> String {
     let mut id = Vec::new();
     let mut rest = Vec::new();
-    for part in kept.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+    for part in kept
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         if extra_is_identity(part) {
             id.push(part);
         } else {
