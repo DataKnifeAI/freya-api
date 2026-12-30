@@ -1898,6 +1898,9 @@ pub fn pin_subject_conflict(
     draft_prompt: &str,
     pins: &[PinHint],
 ) -> Option<PinConflict> {
+    if same_subject_follow_up_cue(message) {
+        return None;
+    }
     if pinned_character_pose_turn(message, pins) {
         if draft_prompt.trim().is_empty() || pinned_character_pose_turn(draft_prompt, pins) {
             return None;
@@ -3297,6 +3300,12 @@ mod tests {
         assert!(pin_subject_conflict(pose, "", &pins).is_none());
         assert!(pin_subject_conflict("her sitting on the railing", "", &pins).is_none());
         assert!(pin_subject_conflict("naked fingering herself", "", &pins).is_none());
+        assert!(pin_subject_conflict(
+            "another one, nude, 1girl, solo, looking at viewer",
+            "example-knight standing on a balcony, smiling, full body",
+            &pins,
+        )
+        .is_none());
         assert!(pin_subject_conflict(
             "the rooftop at night with city lights",
             "example-knight standing on a rooftop",
