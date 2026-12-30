@@ -2122,7 +2122,7 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
     })
 }
 
-fn scene_drops_outfit_tags(prompt: &str) -> bool {
+pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
@@ -2407,7 +2407,8 @@ pub fn pin_list_value(pins: &[PinHint]) -> Value {
 
 /// Put the session pins on generate args and merge their triggers into the prompt.
 pub fn should_merge_community_shared_tags(prompt: &str) -> bool {
-    !crate::router::looks_like_tag_prompt(&prompt.to_ascii_lowercase())
+    scene_drops_outfit_tags(prompt)
+        || !crate::router::looks_like_tag_prompt(&prompt.to_ascii_lowercase())
 }
 
 pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
@@ -2427,7 +2428,7 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if composition_conflicts(&out, tag) {
             continue;
         }
-        if restrict && !extra_is_appearance(tag) && !extra_is_composition(tag) {
+        if restrict && looks_like_wardrobe_token(tag) {
             continue;
         }
         if out.is_empty() {
@@ -4917,7 +4918,7 @@ mod tests {
             subject: Some("example runner".into()),
             kind: Some("LORA".into()),
         };
-        let out = prompt_with_pin_triggers("nude on a rooftop", &[pin]);
+        let out = prompt_with_pin_triggers("nude, 1girl, on a rooftop", &[pin]);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("examplechar"), "{out}");
         assert!(lower.contains("grey skin"), "{out}");
@@ -5002,6 +5003,14 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(lower.contains("1girl"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
+        let body = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &["nipples".into(), "navel".into(), "leotard".into()],
+        );
+        let body_l = body.to_ascii_lowercase();
+        assert!(body_l.contains("nipples"), "{body}");
+        assert!(body_l.contains("navel"), "{body}");
+        assert!(!body_l.contains("leotard"), "{body}");
     }
 
     #[test]
@@ -5027,6 +5036,9 @@ mod tests {
         ));
         assert!(should_merge_community_shared_tags(
             "nude on a rooftop, fingering herself",
+        ));
+        assert!(should_merge_community_shared_tags(
+            "nude, 1girl, solo, looking at viewer",
         ));
     }
 

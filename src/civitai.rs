@@ -230,11 +230,146 @@ pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String>
     community_shared_prompt_tags(&prompts)
 }
 
+fn prompt_looks_nude(prompt: &str) -> bool {
+    prompt_has_words(prompt, &["nude", "naked"])
+}
+
+fn prompt_looks_adult(prompt: &str) -> bool {
+    prompt_has_words(
+        prompt,
+        &["nude", "naked", "nsfw", "sex", "porn", "uncensored"],
+    )
+}
+
+fn prompt_has_words(prompt: &str, words: &[&str]) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| words.contains(&w))
+}
+
+pub fn community_shared_tags_from_nude_items(items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.prompt.as_deref())
+        .filter(|s| prompt_looks_nude(s))
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_nude_prompt_tags(prompts: &[&str]) -> Vec<String> {
+    let nude: Vec<&str> = prompts
+        .iter()
+        .copied()
+        .filter(|s| prompt_looks_nude(s))
+        .collect();
+    community_shared_prompt_tags(&nude)
+}
+
+fn request_shape_keys(request: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "with", "from", "this", "that", "have", "just", "very", "more", "some", "into", "over",
+        "then", "than", "also", "only", "even",
+    ];
+    request
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 4 && !STOP.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// First-pass prior: NSFW asks use nude community posts; SFW asks never mix those in.
+/// Follow-up lines (another one, nude / add …) change the ask and therefore the pool.
+pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<String> {
+    if prompts.is_empty() {
+        return Vec::new();
+    }
+    let adult_ask = prompt_looks_adult(request);
+    let lane: Vec<&str> = prompts
+        .iter()
+        .copied()
+        .filter(|p| prompt_looks_adult(p) == adult_ask)
+        .collect();
+    let lane = if lane.is_empty() {
+        // No matching lane yet — do not cross SFW/NSFW to fill.
+        return Vec::new();
+    } else {
+        lane
+    };
+    let keys = request_shape_keys(request);
+    let subset: Vec<&str> = if keys.is_empty() {
+        lane.clone()
+    } else {
+        let hit: Vec<&str> = lane
+            .iter()
+            .copied()
+            .filter(|p| prompt_has_any_key(p, &keys))
+            .collect();
+        if hit.len() >= 2 {
+            hit
+        } else {
+            lane.clone()
+        }
+    };
+    community_shared_prompt_tags(&subset)
+}
+
+fn prompt_has_any_key(prompt: &str, keys: &[String]) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    keys.iter()
+        .any(|k| words.iter().any(|w| *w == k.as_str()))
+}
+
+pub fn rank_community_tags_from_items(request: &str, items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    rank_community_tags_for_request(request, &prompts)
+}
+
 pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
     let prompts: Vec<&str> = items
         .iter()
         .filter_map(|item| item.negative_prompt.as_deref())
         .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_negative_tags_from_items_for_request(
+    request: &str,
+    items: &[CommunityImage],
+) -> Vec<String> {
+    let adult_ask = prompt_looks_adult(request);
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter(|item| {
+            item.prompt
+                .as_deref()
+                .is_some_and(|p| prompt_looks_adult(p) == adult_ask)
+        })
+        .filter_map(|item| item.negative_prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_negative_tags_for_request(
+    request: &str,
+    pairs: &[(&str, &str)],
+) -> Vec<String> {
+    let adult_ask = prompt_looks_adult(request);
+    let prompts: Vec<&str> = pairs
+        .iter()
+        .filter(|(prompt, _)| prompt_looks_adult(prompt) == adult_ask)
+        .map(|(_, negative)| *negative)
         .collect();
     community_shared_prompt_tags(&prompts)
 }
@@ -2880,6 +3015,52 @@ mod tests {
         assert!(!tags.contains(&"cape".into()), "{tags:?}");
         assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
         assert!(!tags.contains(&"high quality".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn community_shared_nude_prompt_tags_ignore_clothed_posts() {
+        let tags = community_shared_nude_prompt_tags(&[
+            "examplechar, nude, nipples, navel, looking at viewer",
+            "examplechar, nude, nipples, 1girl, masterpiece",
+            "examplechar, leotard, looking at viewer, 1girl",
+        ]);
+        assert!(tags.contains(&"nipples".into()), "{tags:?}");
+        assert!(tags.contains(&"examplechar".into()), "{tags:?}");
+        assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn rank_community_tags_for_request_follows_the_ask() {
+        let prompts = [
+            "examplechar, nude, nipples, navel, 1girl, looking at viewer",
+            "examplechar, nude, nipples, 1girl, masterpiece",
+            "examplechar, leotard, balcony, standing, smiling, 1girl",
+            "examplechar, dress, balcony, standing, looking at viewer",
+        ];
+        let nude = rank_community_tags_for_request("another one, nude, 1girl, solo", &prompts);
+        assert!(nude.contains(&"nipples".into()), "{nude:?}");
+        assert!(!nude.contains(&"leotard".into()), "{nude:?}");
+        let pose = rank_community_tags_for_request("her standing on a balcony, smiling", &prompts);
+        assert!(
+            pose.contains(&"balcony".into()) || pose.contains(&"standing".into()),
+            "{pose:?}"
+        );
+        assert!(!pose.contains(&"nipples".into()), "{pose:?}");
+        let sfw_empty_keys = rank_community_tags_for_request("hi", &prompts);
+        assert!(
+            !sfw_empty_keys.contains(&"nipples".into()),
+            "{sfw_empty_keys:?}"
+        );
+        let negs = community_shared_negative_tags_for_request(
+            "another one, nude, 1girl",
+            &[
+                ("examplechar, nude, 1girl", "clothed, text"),
+                ("examplechar, nude, nipples", "clothed, watermark"),
+                ("examplechar, leotard, balcony", "nsfw, nude"),
+            ],
+        );
+        assert!(negs.contains(&"clothed".into()), "{negs:?}");
+        assert!(!negs.contains(&"nsfw".into()), "{negs:?}");
     }
 
     #[test]

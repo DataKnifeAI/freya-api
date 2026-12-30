@@ -2563,13 +2563,14 @@ async fn execute_chat_action(
                 .trim()
                 .to_string();
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
-            let (tags, negatives) = community_shared_tags_for_pins(state, pinned).await;
             if let Some(prompt) = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
             {
-                let merge_shared = crate::draft::should_merge_community_shared_tags(&prompt);
+                let (tags, negatives) =
+                    community_shared_tags_for_pins(state, pinned, &prompt).await;
+                let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
                     crate::draft::merge_prompt_with_shared_tags(&prompt, &tags)
                 } else {
@@ -8101,6 +8102,14 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         if path.as_ref().is_some_and(|p| p.adult) {
             system.push_str(crate::prefs::LOCAL_ADULT_ENHANCE_CLAUSE);
         }
+        let pool = community_shared_tags_for_pins(state, &req.loras, &req.prompt).await;
+        if !pool.0.is_empty() {
+            system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
+            system.push_str(&pool.0.join(", "));
+            system.push_str(
+                ". First pass stays in the SFW or NSFW lane of the user's ask; they can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
+            );
+        }
         let or = state.openrouter.read().await;
         let first = path.as_ref().map(|p| p.model.as_str());
         let rewritten = match or.chat(&system, &req.prompt, first).await {
@@ -9437,6 +9446,7 @@ async fn studio_inventory(state: &AppState) -> crate::civitai::StudioInventory {
 async fn community_shared_tags_for_pins(
     state: &AppState,
     pinned: &[LoraIn],
+    request: &str,
 ) -> (Vec<String>, Vec<String>) {
     let Some(pin) = pinned.iter().find(|l| {
         l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
@@ -9458,8 +9468,11 @@ async fn community_shared_tags_for_pins(
     .await
     {
         Ok(page) => (
-            crate::civitai::community_shared_tags_from_items(&page.items),
-            crate::civitai::community_shared_negative_tags_from_items(&page.items),
+            crate::civitai::rank_community_tags_from_items(request, &page.items),
+            crate::civitai::community_shared_negative_tags_from_items_for_request(
+                request,
+                &page.items,
+            ),
         ),
         Err(_) => (Vec::new(), Vec::new()),
     }
