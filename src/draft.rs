@@ -2322,7 +2322,6 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
     out
 }
 
-
 fn drop_solo_when_mixed_counts(prompt: &str) -> String {
     let (wants_girl, wants_boy) = prompt_wants_girl_boy(prompt);
     if !(wants_girl && wants_boy) {
@@ -4939,7 +4938,10 @@ mod tests {
         );
         assert_eq!(parsed.lookup, LookupIntent::Skip);
         assert!(
-            parsed.scene.to_ascii_lowercase().contains("feet out of frame"),
+            parsed
+                .scene
+                .to_ascii_lowercase()
+                .contains("feet out of frame"),
             "{}",
             parsed.scene
         );
