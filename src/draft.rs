@@ -2127,7 +2127,10 @@ pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
-fn insert_tag_after_nude(prompt: &str, tag: &str) -> String {
+fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
+    if tags.is_empty() {
+        return prompt.to_string();
+    }
     let mut parts: Vec<String> = prompt
         .split(',')
         .map(|p| p.trim().to_string())
@@ -2139,10 +2142,19 @@ fn insert_tag_after_nude(prompt: &str, tag: &str) -> String {
     });
     match idx {
         Some(i) => {
-            parts.insert(i + 1, tag.trim().to_string());
+            parts.splice(i + 1..i + 1, tags.iter().cloned());
             parts.join(", ")
         }
-        None => format!("{prompt}, {tag}"),
+        // No nude anchor: keep the tags inside the head clause so CLIP
+        // truncation cannot drop them; appending at the end would put
+        // them after the ';' scene remainder.
+        None => {
+            let joined = tags.join(", ");
+            match prompt.split_once(';') {
+                Some((head, tail)) => format!("{head}, {joined}; {}", tail.trim_start()),
+                None => format!("{joined}, {prompt}"),
+            }
+        }
     }
 }
 
@@ -2426,6 +2438,7 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         return out;
     }
     let restrict = scene_drops_outfit_tags(prompt);
+    let mut anatomy: Vec<String> = Vec::new();
     for tag in tags {
         let tag = tag.trim();
         if tag.is_empty() || phrase_present(&out, tag) {
@@ -2443,10 +2456,17 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if out.is_empty() {
             out = tag.to_string();
         } else if restrict {
-            out = insert_tag_after_nude(&out, tag);
+            // Defer so the whole anatomy block lands after the nude anchor
+            // in input order (one splice keeps it ahead of CLIP truncation).
+            if !anatomy.iter().any(|t| t == tag) {
+                anatomy.push(tag.to_string());
+            }
         } else {
             out = format!("{out}, {tag}");
         }
+    }
+    if restrict && !anatomy.is_empty() {
+        out = insert_tags_after_nude(&out, &anatomy);
     }
     out
 }
@@ -5030,6 +5050,30 @@ mod tests {
         let nipples_at = iterate_l.find("nipples").expect(&iterate);
         let balcony_at = iterate_l.find("balcony").expect(&iterate);
         assert!(nipples_at < balcony_at, "{iterate}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_preserves_anatomy_order_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude, 1girl, solo",
+            &["navel".into(), "nipples".into()],
+        );
+        let lower = out.to_ascii_lowercase();
+        let navel_at = lower.find("navel").expect(&out);
+        let nipples_at = lower.find("nipples").expect(&out);
+        assert!(navel_at < nipples_at, "{out}");
+        assert!(lower.starts_with("nude, navel, nipples"), "{out}");
+    }
+
+    #[test]
+    fn insert_tags_after_nude_falls_back_inside_head_clause() {
+        let tags = vec!["nipples".to_string()];
+        let out = insert_tags_after_nude("1girl, balcony; smiling, outdoors", &tags);
+        assert_eq!(out, "1girl, balcony, nipples; smiling, outdoors");
+        let out = insert_tags_after_nude("1girl, balcony", &tags);
+        assert_eq!(out, "nipples, 1girl, balcony");
+        let out = insert_tags_after_nude("1girl, balcony", &[]);
+        assert_eq!(out, "1girl, balcony");
     }
 
     #[test]
