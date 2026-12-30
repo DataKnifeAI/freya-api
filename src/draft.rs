@@ -1434,7 +1434,7 @@ pub fn apply_message_with_prior(
                                 out.prompt = if kept.is_empty() {
                                     clause.to_string()
                                 } else {
-                                    format!("{clause}; {kept}")
+                                    pull_identity_forward(clause, &kept)
                                 };
                             } else {
                                 out.prompt = format!("{base}; {clause}");
@@ -2186,6 +2186,58 @@ fn drop_wardrobe_tokens(prompt: &str) -> String {
 fn extra_is_appearance(token: &str) -> bool {
     let t = token.to_ascii_lowercase();
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
+}
+
+fn extra_is_identity(token: &str) -> bool {
+    if extra_is_appearance(token) {
+        return true;
+    }
+    const MARK: &[&str] = &[
+        "cyclops",
+        "lipstick",
+        "makeup",
+        "scar",
+        "tattoo",
+        "horns",
+        "eyepatch",
+        "freckles",
+        "mole",
+        "one-eye",
+        "one eyed",
+        "one eye",
+    ];
+    let t = token.trim().to_ascii_lowercase();
+    MARK.iter().any(|m| {
+        if m.contains(' ') {
+            t.contains(m)
+        } else {
+            cue_word(&t, m)
+        }
+    })
+}
+
+fn pull_identity_forward(clause: &str, kept: &str) -> String {
+    let mut id = Vec::new();
+    let mut rest = Vec::new();
+    for part in kept
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if extra_is_identity(part) {
+            id.push(part);
+        } else {
+            rest.push(part);
+        }
+    }
+    let mut out = clause.trim().to_string();
+    if !id.is_empty() {
+        out = format!("{out}, {}", id.join(", "));
+    }
+    if !rest.is_empty() {
+        out = format!("{out}; {}", rest.join(", "));
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3825,6 +3877,21 @@ mod tests {
         let sl = stripped.prompt.to_ascii_lowercase();
         assert!(sl.contains("nude"), "{sl}");
         assert!(!sl.contains("leotard"), "{sl}");
+        let ident = GenerateDraft {
+            prompt:
+                "examplechar standing on a balcony, smiling, leotard, cyclops, lipstick, one-eye"
+                    .into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let next = apply_message(&ident, "another one, nude, 1girl, solo", Flow::Iterate);
+        let p = next.prompt.to_ascii_lowercase();
+        let cyclops = p.find("cyclops").expect(&p);
+        let lipstick = p.find("lipstick").expect(&p);
+        let balcony = p.find("balcony").expect(&p);
+        assert!(cyclops < balcony, "{p}");
+        assert!(lipstick < balcony, "{p}");
     }
 
     #[test]
