@@ -2129,11 +2129,40 @@ fn scene_drops_outfit_tags(prompt: &str) -> bool {
 
 fn looks_like_wardrobe_token(token: &str) -> bool {
     const MARK: &[&str] = &[
-        "leotard", "cape", "hood", "dress", "uniform", "boots", "shirt", "skirt",
-        "jacket", "coat", "sleeveless", "belt", "bodysuit", "tank top", "crop top",
-        "pants", "shorts", "gloves", "shoes", "socks", "bra", "panties", "swimsuit",
-        "bikini", "necktie", "scarf", "armor", "tights", "stockings", "hoodie",
-        "sweater", "clothes", "clothing", "outfit",
+        "leotard",
+        "cape",
+        "hood",
+        "dress",
+        "uniform",
+        "boots",
+        "shirt",
+        "skirt",
+        "jacket",
+        "coat",
+        "sleeveless",
+        "belt",
+        "bodysuit",
+        "tank top",
+        "crop top",
+        "pants",
+        "shorts",
+        "gloves",
+        "shoes",
+        "socks",
+        "bra",
+        "panties",
+        "swimsuit",
+        "bikini",
+        "necktie",
+        "scarf",
+        "armor",
+        "tights",
+        "stockings",
+        "hoodie",
+        "sweater",
+        "clothes",
+        "clothing",
+        "outfit",
     ];
     let t = token.trim().to_ascii_lowercase();
     MARK.iter().any(|m| t.contains(m))
@@ -3770,7 +3799,10 @@ mod tests {
         assert!(!p.contains("leotard"), "{p}");
         assert!(!p.contains("cape"), "{p}");
         assert!(!p.contains("hood"), "{p}");
-        assert!(p.contains("examplechar") || p.contains("balcony") || p.contains("smiling"), "{p}");
+        assert!(
+            p.contains("examplechar") || p.contains("balcony") || p.contains("smiling"),
+            "{p}"
+        );
     }
 
     #[test]
