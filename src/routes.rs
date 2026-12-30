@@ -9469,7 +9469,10 @@ async fn community_shared_tags_for_pins(
     {
         Ok(page) => (
             crate::civitai::rank_community_tags_from_items(request, &page.items),
-            crate::civitai::community_shared_negative_tags_from_items(&page.items),
+            crate::civitai::community_shared_negative_tags_from_items_for_request(
+                request,
+                &page.items,
+            ),
         ),
         Err(_) => (Vec::new(), Vec::new()),
     }

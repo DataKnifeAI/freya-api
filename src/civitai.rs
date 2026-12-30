@@ -297,29 +297,32 @@ pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<S
     } else {
         lane
     };
-    let subset: Vec<&str> = if adult_ask {
+    let keys = request_shape_keys(request);
+    let subset: Vec<&str> = if keys.is_empty() {
         lane.clone()
     } else {
-        let keys = request_shape_keys(request);
-        if keys.is_empty() {
-            lane.clone()
+        let hit: Vec<&str> = lane
+            .iter()
+            .copied()
+            .filter(|p| prompt_has_any_key(p, &keys))
+            .collect();
+        if hit.len() >= 2 {
+            hit
         } else {
-            let hit: Vec<&str> = lane
-                .iter()
-                .copied()
-                .filter(|p| {
-                    let pl = p.to_ascii_lowercase();
-                    keys.iter().any(|k| pl.contains(k.as_str()))
-                })
-                .collect();
-            if hit.len() >= 2 {
-                hit
-            } else {
-                lane.clone()
-            }
+            lane.clone()
         }
     };
     community_shared_prompt_tags(&subset)
+}
+
+fn prompt_has_any_key(prompt: &str, keys: &[String]) -> bool {
+    let words: Vec<&str> = prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    keys.iter()
+        .any(|k| words.iter().any(|w| *w == k.as_str()))
 }
 
 pub fn rank_community_tags_from_items(request: &str, items: &[CommunityImage]) -> Vec<String> {
@@ -336,6 +339,37 @@ pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Ve
         .iter()
         .filter_map(|item| item.negative_prompt.as_deref())
         .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_negative_tags_from_items_for_request(
+    request: &str,
+    items: &[CommunityImage],
+) -> Vec<String> {
+    let adult_ask = prompt_looks_adult(request);
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter(|item| {
+            item.prompt
+                .as_deref()
+                .is_some_and(|p| prompt_looks_adult(p) == adult_ask)
+        })
+        .filter_map(|item| item.negative_prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_negative_tags_for_request(
+    request: &str,
+    pairs: &[(&str, &str)],
+) -> Vec<String> {
+    let adult_ask = prompt_looks_adult(request);
+    let prompts: Vec<&str> = pairs
+        .iter()
+        .filter(|(prompt, _)| prompt_looks_adult(prompt) == adult_ask)
+        .map(|(_, negative)| *negative)
         .collect();
     community_shared_prompt_tags(&prompts)
 }
@@ -3017,6 +3051,16 @@ mod tests {
             !sfw_empty_keys.contains(&"nipples".into()),
             "{sfw_empty_keys:?}"
         );
+        let negs = community_shared_negative_tags_for_request(
+            "another one, nude, 1girl",
+            &[
+                ("examplechar, nude, 1girl", "clothed, text"),
+                ("examplechar, nude, nipples", "clothed, watermark"),
+                ("examplechar, leotard, balcony", "nsfw, nude"),
+            ],
+        );
+        assert!(negs.contains(&"clothed".into()), "{negs:?}");
+        assert!(!negs.contains(&"nsfw".into()), "{negs:?}");
     }
 
     #[test]
