@@ -1431,11 +1431,17 @@ pub fn apply_message_with_prior(
                         Some(clause) if !prompt_already_contains(&out.prompt, clause) => {
                             if scene_drops_outfit_tags(clause) {
                                 let kept = drop_wardrobe_tokens(&base);
-                                out.prompt = if kept.is_empty() {
-                                    clause.to_string()
+                                let kept = if kept.is_empty() {
+                                    base.split([',', ';'])
+                                        .next()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(base.as_str())
+                                        .to_string()
                                 } else {
-                                    format!("{clause}, {kept}")
+                                    kept
                                 };
+                                out.prompt = format!("{clause}; {kept}");
                             } else {
                                 out.prompt = format!("{base}; {clause}");
                             }
@@ -2165,12 +2171,18 @@ fn looks_like_wardrobe_token(token: &str) -> bool {
         "outfit",
     ];
     let t = token.trim().to_ascii_lowercase();
-    MARK.iter().any(|m| t.contains(m))
+    MARK.iter().any(|m| {
+        if m.contains(' ') {
+            t.contains(m)
+        } else {
+            cue_word(&t, m)
+        }
+    })
 }
 
 fn drop_wardrobe_tokens(prompt: &str) -> String {
     prompt
-        .split(',')
+        .split([',', ';'])
         .map(str::trim)
         .filter(|part| !part.is_empty() && !looks_like_wardrobe_token(part))
         .collect::<Vec<_>>()
@@ -3803,6 +3815,12 @@ mod tests {
             p.contains("examplechar") || p.contains("balcony") || p.contains("smiling"),
             "{p}"
         );
+        assert!(!looks_like_wardrobe_token("library"));
+        assert!(!looks_like_wardrobe_token("escape"));
+        assert!(looks_like_wardrobe_token("red dress"));
+        let semi = drop_wardrobe_tokens("examplechar; leotard; balcony");
+        assert!(!semi.to_ascii_lowercase().contains("leotard"), "{semi}");
+        assert!(semi.to_ascii_lowercase().contains("examplechar"), "{semi}");
     }
 
     #[test]
