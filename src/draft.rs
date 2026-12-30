@@ -2562,8 +2562,7 @@ pub fn pinned_character_pose_turn(message: &str, pins: &[PinHint]) -> bool {
     pins.iter().any(|p| pin_character_subject(p).is_some())
         && (scene_only_for_pin(&scene)
             || her_pose_follow_up(&scene)
-            || follow_up_pose_clause(&scene)
-                .is_some_and(|rest| user_subject_token(rest).is_none()))
+            || follow_up_pose_clause(&scene).is_some_and(|rest| user_subject_token(rest).is_none()))
 }
 
 fn chat_or_tool_or_iterate(message: &str) -> bool {
