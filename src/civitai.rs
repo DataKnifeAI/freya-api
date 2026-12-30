@@ -180,9 +180,15 @@ const COMMUNITY_IMAGE_LIMIT_MAX: u32 = 100;
 /// Tags that appear in at least two community prompts (one prompt: keep its tags).
 /// Skips generic quality tokens so the rest can be used as trigger/identity extras.
 pub fn community_shared_prompt_tags(prompts: &[&str]) -> Vec<String> {
+    let min = if prompts.len() >= 2 { 2 } else { 1 };
+    community_shared_prompt_tags_min(prompts, min)
+}
+
+fn community_shared_prompt_tags_min(prompts: &[&str], min: usize) -> Vec<String> {
     if prompts.is_empty() {
         return Vec::new();
     }
+    let min = min.max(1);
     let mut freq: HashMap<String, usize> = HashMap::new();
     for prompt in prompts {
         let mut seen = HashSet::new();
@@ -192,7 +198,6 @@ pub fn community_shared_prompt_tags(prompts: &[&str]) -> Vec<String> {
             }
         }
     }
-    let min = if prompts.len() >= 2 { 2 } else { 1 };
     let mut tags: Vec<(String, usize)> = freq.into_iter().filter(|(_, n)| *n >= min).collect();
     tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     tags.into_iter().take(24).map(|(t, _)| t).collect()
@@ -291,12 +296,15 @@ pub fn rank_community_tags_for_request_ranked(
     allow_adult: bool,
     extra_triggers: &[&str],
 ) -> Vec<String> {
-    community_shared_prompt_tags(&select_community_prompts(
-        request,
-        prompts,
-        allow_adult,
-        extra_triggers,
-    ))
+    let selected = select_community_prompts(request, prompts, allow_adult, extra_triggers);
+    let min = if allow_adult && prompt_looks_adult(request) {
+        1
+    } else if selected.len() >= 2 {
+        2
+    } else {
+        1
+    };
+    community_shared_prompt_tags_min(&selected, min)
 }
 
 fn select_community_prompts<'a>(
@@ -308,6 +316,7 @@ fn select_community_prompts<'a>(
     if prompts.is_empty() {
         return Vec::new();
     }
+    let request_adult = prompt_looks_adult(request);
     let pool: Vec<&str> = if allow_adult {
         prompts.to_vec()
     } else {
@@ -316,6 +325,20 @@ fn select_community_prompts<'a>(
             .copied()
             .filter(|p| !prompt_looks_adult(p))
             .collect()
+    };
+    let pool: Vec<&str> = if allow_adult && request_adult {
+        let adult: Vec<&str> = pool
+            .iter()
+            .copied()
+            .filter(|p| prompt_looks_adult(p))
+            .collect();
+        if adult.is_empty() {
+            pool
+        } else {
+            adult
+        }
+    } else {
+        pool
     };
     if pool.is_empty() {
         return Vec::new();
@@ -3156,6 +3179,44 @@ mod tests {
         );
         assert!(negs.contains(&"clothed".into()), "{negs:?}");
         assert!(!negs.contains(&"nsfw".into()), "{negs:?}");
+    }
+
+    #[test]
+    fn nude_request_pulls_community_anatomy_when_pref_is_on() {
+        let prompts = [
+            "examplechar, nude, nipples, navel, 1girl",
+            "examplechar, nude, nipples, 1girl, looking at viewer",
+            "examplechar, leotard, balcony, standing, 1girl",
+        ];
+        let tags = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &prompts,
+            true,
+            &["examplechar"],
+        );
+        assert!(tags.contains(&"nipples".into()), "{tags:?}");
+        assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+        let blocked = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &prompts,
+            false,
+            &["examplechar"],
+        );
+        assert!(!blocked.contains(&"nipples".into()), "{blocked:?}");
+        let sparse = [
+            "examplechar, nude, 1girl",
+            "examplechar, nude, 1girl, looking at viewer",
+            "examplechar, nude, 1girl, solo",
+            "examplechar, nude, 1girl, smile",
+            "examplechar, nude, nipples, 1girl",
+        ];
+        let sparse_tags = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &sparse,
+            true,
+            &["examplechar"],
+        );
+        assert!(sparse_tags.contains(&"nipples".into()), "{sparse_tags:?}");
     }
 
     #[test]

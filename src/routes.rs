@@ -8024,6 +8024,15 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         req.backend = Some("local".into());
     }
 
+    if req.backend.as_deref() == Some("local") {
+        let alignment = state.config.read().await.alignment_prefs();
+        if !crate::router::adult_prompt_allowed(&alignment, &req.prompt) {
+            return Err(ApiError::Msg(
+                crate::router::ADULT_SETTING_REQUIRED.to_string(),
+            ));
+        }
+    }
+
     let style_size = if client_size.is_none() {
         req.size.clone()
     } else {
@@ -8107,7 +8116,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
             system.push_str(&pool.0.join(", "));
             system.push_str(
-                ". Weight tags that match the user's words and the pin's trigger words. Studio Show NSFW / uncensored is the adult preference — not a hard SFW/NSFW split. They can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
+                ". When Show NSFW or uncensored is on, a nude ask should include anatomy tags from matching community posts. Weight tags that match the user's words and the pin's trigger words. They can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
             );
         }
         let or = state.openrouter.read().await;
