@@ -2563,12 +2563,13 @@ async fn execute_chat_action(
                 .trim()
                 .to_string();
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
-            let (tags, negatives) = community_shared_tags_for_pins(state, pinned).await;
             if let Some(prompt) = args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
             {
+                let nude = crate::draft::scene_drops_outfit_tags(&prompt);
+                let (tags, negatives) = community_shared_tags_for_pins(state, pinned, nude).await;
                 let merge_shared = crate::draft::should_merge_community_shared_tags(&prompt);
                 let merged = if merge_shared {
                     crate::draft::merge_prompt_with_shared_tags(&prompt, &tags)
@@ -9437,6 +9438,7 @@ async fn studio_inventory(state: &AppState) -> crate::civitai::StudioInventory {
 async fn community_shared_tags_for_pins(
     state: &AppState,
     pinned: &[LoraIn],
+    nude: bool,
 ) -> (Vec<String>, Vec<String>) {
     let Some(pin) = pinned.iter().find(|l| {
         l.model_id.filter(|n| *n > 0).is_some() || l.version_id.filter(|n| *n > 0).is_some()
@@ -9458,7 +9460,11 @@ async fn community_shared_tags_for_pins(
     .await
     {
         Ok(page) => (
-            crate::civitai::community_shared_tags_from_items(&page.items),
+            if nude {
+                crate::civitai::community_shared_tags_from_nude_items(&page.items)
+            } else {
+                crate::civitai::community_shared_tags_from_items(&page.items)
+            },
             crate::civitai::community_shared_negative_tags_from_items(&page.items),
         ),
         Err(_) => (Vec::new(), Vec::new()),

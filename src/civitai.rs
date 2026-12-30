@@ -230,6 +230,31 @@ pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String>
     community_shared_prompt_tags(&prompts)
 }
 
+fn prompt_looks_nude(prompt: &str) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "nude" || w == "naked")
+}
+
+pub fn community_shared_tags_from_nude_items(items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.prompt.as_deref())
+        .filter(|s| prompt_looks_nude(s))
+        .collect();
+    community_shared_prompt_tags(&prompts)
+}
+
+pub fn community_shared_nude_prompt_tags(prompts: &[&str]) -> Vec<String> {
+    let nude: Vec<&str> = prompts
+        .iter()
+        .copied()
+        .filter(|s| prompt_looks_nude(s))
+        .collect();
+    community_shared_prompt_tags(&nude)
+}
+
 pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
     let prompts: Vec<&str> = items
         .iter()
@@ -2880,6 +2905,18 @@ mod tests {
         assert!(!tags.contains(&"cape".into()), "{tags:?}");
         assert!(!tags.contains(&"masterpiece".into()), "{tags:?}");
         assert!(!tags.contains(&"high quality".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn community_shared_nude_prompt_tags_ignore_clothed_posts() {
+        let tags = community_shared_nude_prompt_tags(&[
+            "examplechar, nude, nipples, navel, looking at viewer",
+            "examplechar, nude, nipples, 1girl, masterpiece",
+            "examplechar, leotard, looking at viewer, 1girl",
+        ]);
+        assert!(tags.contains(&"nipples".into()), "{tags:?}");
+        assert!(tags.contains(&"examplechar".into()), "{tags:?}");
+        assert!(!tags.contains(&"leotard".into()), "{tags:?}");
     }
 
     #[test]

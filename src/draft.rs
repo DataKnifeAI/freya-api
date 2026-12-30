@@ -2122,7 +2122,7 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
     })
 }
 
-fn scene_drops_outfit_tags(prompt: &str) -> bool {
+pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
@@ -2186,51 +2186,6 @@ fn drop_wardrobe_tokens(prompt: &str) -> String {
 fn extra_is_appearance(token: &str) -> bool {
     let t = token.to_ascii_lowercase();
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
-}
-
-fn ensure_nude_anatomy(prompt: &str) -> String {
-    if !scene_drops_outfit_tags(prompt) {
-        return prompt.to_string();
-    }
-    let lower = prompt.to_ascii_lowercase();
-    let (girl, boy) = prompt_wants_girl_boy(prompt);
-    let mut add: Vec<&str> = Vec::new();
-    if !cue_word(&lower, "nipples") && !cue_word(&lower, "nipple") {
-        add.push("nipples");
-    }
-    if !cue_word(&lower, "navel") {
-        add.push("navel");
-    }
-    if girl && !boy {
-        if !cue_word(&lower, "pussy")
-            && !cue_word(&lower, "penis")
-            && !lower.contains("vagina")
-        {
-            add.push("pussy");
-        }
-    } else if boy && !girl && !cue_word(&lower, "penis") {
-        add.push("penis");
-    }
-    if add.is_empty() {
-        return prompt.to_string();
-    }
-    let extra = add.join(", ");
-    let mut parts: Vec<String> = prompt
-        .split(',')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let idx = parts.iter().position(|p| {
-        let t = p.to_ascii_lowercase();
-        cue_word(&t, "nude") || cue_word(&t, "naked")
-    });
-    match idx {
-        Some(i) => {
-            parts.insert(i + 1, extra);
-            parts.join(", ")
-        }
-        None => format!("{prompt}, {extra}"),
-    }
 }
 
 fn extra_is_identity(token: &str) -> bool {
@@ -2424,7 +2379,7 @@ pub fn prompt_with_pin_triggers(prompt: &str, pins: &[PinHint]) -> String {
             out = format!("{out}, {trigger}");
         }
     }
-    ensure_nude_anatomy(&out)
+    out
 }
 
 pub fn pin_list_value(pins: &[PinHint]) -> Value {
@@ -2452,7 +2407,8 @@ pub fn pin_list_value(pins: &[PinHint]) -> Value {
 
 /// Put the session pins on generate args and merge their triggers into the prompt.
 pub fn should_merge_community_shared_tags(prompt: &str) -> bool {
-    !crate::router::looks_like_tag_prompt(&prompt.to_ascii_lowercase())
+    scene_drops_outfit_tags(prompt)
+        || !crate::router::looks_like_tag_prompt(&prompt.to_ascii_lowercase())
 }
 
 pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
@@ -2472,7 +2428,7 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if composition_conflicts(&out, tag) {
             continue;
         }
-        if restrict && !extra_is_appearance(tag) && !extra_is_composition(tag) {
+        if restrict && looks_like_wardrobe_token(tag) {
             continue;
         }
         if out.is_empty() {
@@ -4968,22 +4924,6 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
         assert!(!lower.contains("boots"), "{out}");
-        assert!(lower.contains("nipples"), "{out}");
-        assert!(lower.contains("navel"), "{out}");
-        assert!(lower.contains("pussy"), "{out}");
-        let clothed = prompt_with_pin_triggers(
-            "standing on a rooftop, smiling",
-            &[PinHint {
-                name: "example runner (テストランナー) ~ Example Series | Illustrious".into(),
-                scale: 1.0,
-                path: Some("loras/example-runner.safetensors".into()),
-                trigger_word: Some("examplechar, grey skin, leotard, boots,".into()),
-                subject: Some("example runner".into()),
-                kind: Some("LORA".into()),
-            }],
-        );
-        let clothed_l = clothed.to_ascii_lowercase();
-        assert!(!clothed_l.contains("nipples"), "{clothed}");
     }
 
     #[test]
@@ -5063,6 +5003,14 @@ mod tests {
         assert!(lower.contains("grey skin"), "{out}");
         assert!(lower.contains("1girl"), "{out}");
         assert!(!lower.contains("leotard"), "{out}");
+        let body = merge_prompt_with_shared_tags(
+            "nude on a rooftop, examplechar",
+            &["nipples".into(), "navel".into(), "leotard".into()],
+        );
+        let body_l = body.to_ascii_lowercase();
+        assert!(body_l.contains("nipples"), "{body}");
+        assert!(body_l.contains("navel"), "{body}");
+        assert!(!body_l.contains("leotard"), "{body}");
     }
 
     #[test]
@@ -5088,6 +5036,9 @@ mod tests {
         ));
         assert!(should_merge_community_shared_tags(
             "nude on a rooftop, fingering herself",
+        ));
+        assert!(should_merge_community_shared_tags(
+            "nude, 1girl, solo, looking at viewer",
         ));
     }
 
