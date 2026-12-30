@@ -1431,17 +1431,11 @@ pub fn apply_message_with_prior(
                         Some(clause) if !prompt_already_contains(&out.prompt, clause) => {
                             if scene_drops_outfit_tags(clause) {
                                 let kept = drop_wardrobe_tokens(&base);
-                                let kept = if kept.is_empty() {
-                                    base.split([',', ';'])
-                                        .next()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(base.as_str())
-                                        .to_string()
+                                out.prompt = if kept.is_empty() {
+                                    clause.to_string()
                                 } else {
-                                    kept
+                                    format!("{clause}; {kept}")
                                 };
-                                out.prompt = format!("{clause}; {kept}");
                             } else {
                                 out.prompt = format!("{base}; {clause}");
                             }
@@ -3821,6 +3815,16 @@ mod tests {
         let semi = drop_wardrobe_tokens("examplechar; leotard; balcony");
         assert!(!semi.to_ascii_lowercase().contains("leotard"), "{semi}");
         assert!(semi.to_ascii_lowercase().contains("examplechar"), "{semi}");
+        let only_kit = GenerateDraft {
+            prompt: "leotard, cape, hood".into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let stripped = apply_message(&only_kit, "another one, nude, 1girl, solo", Flow::Iterate);
+        let sl = stripped.prompt.to_ascii_lowercase();
+        assert!(sl.contains("nude"), "{sl}");
+        assert!(!sl.contains("leotard"), "{sl}");
     }
 
     #[test]
