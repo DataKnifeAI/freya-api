@@ -3121,8 +3121,12 @@ mod tests {
             "examplechar, leotard, standing, 1girl",
             "examplechar, nude, nipples, 1girl",
         ];
-        let by_trigger =
-            rank_community_tags_for_request_ranked("her standing on a balcony", &kit, true, &["leotard"]);
+        let by_trigger = rank_community_tags_for_request_ranked(
+            "her standing on a balcony",
+            &kit,
+            true,
+            &["leotard"],
+        );
         assert!(by_trigger.contains(&"leotard".into()), "{by_trigger:?}");
         assert!(!by_trigger.contains(&"nipples".into()), "{by_trigger:?}");
         let negs = community_shared_negative_tags_for_request(
