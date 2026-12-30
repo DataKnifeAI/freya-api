@@ -1429,7 +1429,16 @@ pub fn apply_message_with_prior(
                     match follow_up_pose_clause(msg).map(str::trim) {
                         Some("") => {}
                         Some(clause) if !prompt_already_contains(&out.prompt, clause) => {
-                            out.prompt = format!("{base}; {clause}");
+                            if scene_drops_outfit_tags(clause) {
+                                let kept = drop_wardrobe_tokens(&base);
+                                out.prompt = if kept.is_empty() {
+                                    clause.to_string()
+                                } else {
+                                    format!("{clause}; {kept}")
+                                };
+                            } else {
+                                out.prompt = format!("{base}; {clause}");
+                            }
                         }
                         Some(_) => {}
                         None => {
@@ -2116,6 +2125,62 @@ pub fn pin_covers_lookup(pins: &[PinHint], query: &str, message: &str) -> bool {
 fn scene_drops_outfit_tags(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
+}
+
+fn looks_like_wardrobe_token(token: &str) -> bool {
+    const MARK: &[&str] = &[
+        "leotard",
+        "cape",
+        "hood",
+        "dress",
+        "uniform",
+        "boots",
+        "shirt",
+        "skirt",
+        "jacket",
+        "coat",
+        "sleeveless",
+        "belt",
+        "bodysuit",
+        "tank top",
+        "crop top",
+        "pants",
+        "shorts",
+        "gloves",
+        "shoes",
+        "socks",
+        "bra",
+        "panties",
+        "swimsuit",
+        "bikini",
+        "necktie",
+        "scarf",
+        "armor",
+        "tights",
+        "stockings",
+        "hoodie",
+        "sweater",
+        "clothes",
+        "clothing",
+        "outfit",
+    ];
+    let t = token.trim().to_ascii_lowercase();
+    MARK.iter().any(|m| {
+        if m.contains(' ') {
+            t.contains(m)
+        } else {
+            cue_word(&t, m)
+        }
+    })
+}
+
+fn drop_wardrobe_tokens(prompt: &str) -> String {
+    prompt
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !looks_like_wardrobe_token(part))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn extra_is_appearance(token: &str) -> bool {
@@ -3718,6 +3783,48 @@ mod tests {
         assert!(p.contains("sitting on the railing"), "{p}");
         assert!(!p.contains("another one"), "{p}");
         assert_eq!(next.status, "ready");
+    }
+
+    #[test]
+    fn iterate_nude_puts_nude_ahead_of_the_prior_scene() {
+        let d = GenerateDraft {
+            prompt: "examplechar standing on a balcony, smiling, leotard, cape, hood, full body"
+                .into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let next = apply_message(&d, "another one, nude, 1girl, solo", Flow::Iterate);
+        let p = next.prompt.to_ascii_lowercase();
+        assert!(p.contains("nude"), "{p}");
+        let nude_at = p.find("nude").unwrap();
+        assert!(
+            nude_at < 8,
+            "nude must lead so CLIP does not truncate it: {p}"
+        );
+        assert!(!p.contains("leotard"), "{p}");
+        assert!(!p.contains("cape"), "{p}");
+        assert!(!p.contains("hood"), "{p}");
+        assert!(
+            p.contains("examplechar") || p.contains("balcony") || p.contains("smiling"),
+            "{p}"
+        );
+        assert!(!looks_like_wardrobe_token("library"));
+        assert!(!looks_like_wardrobe_token("escape"));
+        assert!(looks_like_wardrobe_token("red dress"));
+        let semi = drop_wardrobe_tokens("examplechar; leotard; balcony");
+        assert!(!semi.to_ascii_lowercase().contains("leotard"), "{semi}");
+        assert!(semi.to_ascii_lowercase().contains("examplechar"), "{semi}");
+        let only_kit = GenerateDraft {
+            prompt: "leotard, cape, hood".into(),
+            last_artifact_id: Some("example-art".into()),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        let stripped = apply_message(&only_kit, "another one, nude, 1girl, solo", Flow::Iterate);
+        let sl = stripped.prompt.to_ascii_lowercase();
+        assert!(sl.contains("nude"), "{sl}");
+        assert!(!sl.contains("leotard"), "{sl}");
     }
 
     #[test]
