@@ -9463,7 +9463,7 @@ async fn community_shared_tags_for_pins(
         state,
         pin.model_id.filter(|n| *n > 0),
         pin.version_id.filter(|n| *n > 0),
-        prefs.allow_nsfw_local,
+        allow_adult,
         12,
         None,
         None,

@@ -282,7 +282,7 @@ fn request_shape_keys(request: &str) -> Vec<String> {
 /// Rank community prompts by request + LoRA trigger overlap.
 /// `allow_adult` is the studio preference (Show NSFW / uncensored), not a hard SFW/NSFW split of the ask.
 pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<String> {
-    rank_community_tags_for_request_ranked(request, prompts, true, &[])
+    rank_community_tags_for_request_ranked(request, prompts, false, &[])
 }
 
 pub fn rank_community_tags_for_request_ranked(
@@ -325,7 +325,7 @@ fn select_community_prompts<'a>(
         keys.extend(request_shape_keys(extra));
     }
     if keys.is_empty() {
-        return pool;
+        return fallback_community_prompts(request, &pool);
     }
     let scored: Vec<(&str, usize)> = pool
         .iter()
@@ -334,7 +334,7 @@ fn select_community_prompts<'a>(
         .collect();
     let max = scored.iter().map(|(_, n)| *n).max().unwrap_or(0);
     if max == 0 {
-        return pool;
+        return fallback_community_prompts(request, &pool);
     }
     let top: Vec<&str> = scored
         .iter()
@@ -352,7 +352,18 @@ fn select_community_prompts<'a>(
     if any.len() >= 2 {
         any
     } else {
-        pool
+        fallback_community_prompts(request, &pool)
+    }
+}
+
+fn fallback_community_prompts<'a>(request: &str, pool: &'a [&str]) -> Vec<&'a str> {
+    if prompt_looks_adult(request) {
+        pool.to_vec()
+    } else {
+        pool.iter()
+            .copied()
+            .filter(|p| !prompt_looks_adult(p))
+            .collect()
     }
 }
 
@@ -365,10 +376,6 @@ fn prompt_has_word(prompt: &str, word: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|w| w == word)
-}
-
-fn prompt_has_any_key(prompt: &str, keys: &[String]) -> bool {
-    keys.iter().any(|k| prompt_has_word(prompt, k))
 }
 
 pub fn rank_community_tags_from_items(
@@ -423,7 +430,7 @@ pub fn community_shared_negative_tags_for_request(
     request: &str,
     pairs: &[(&str, &str)],
 ) -> Vec<String> {
-    community_shared_negative_tags_for_request_ranked(request, pairs, true, &[])
+    community_shared_negative_tags_for_request_ranked(request, pairs, false, &[])
 }
 
 pub fn community_shared_negative_tags_for_request_ranked(
@@ -3105,7 +3112,12 @@ mod tests {
             "examplechar, leotard, balcony, standing, smiling, 1girl",
             "examplechar, dress, balcony, standing, looking at viewer",
         ];
-        let nude = rank_community_tags_for_request("another one, nude, 1girl, solo", &prompts);
+        let nude = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &prompts,
+            true,
+            &[],
+        );
         assert!(nude.contains(&"nipples".into()), "{nude:?}");
         assert!(!nude.contains(&"leotard".into()), "{nude:?}");
         let pose = rank_community_tags_for_request("her standing on a balcony, smiling", &prompts);
@@ -3114,8 +3126,9 @@ mod tests {
             "{pose:?}"
         );
         assert!(!pose.contains(&"nipples".into()), "{pose:?}");
-        let sfw_pref = rank_community_tags_for_request_ranked("hi", &prompts, false, &[]);
-        assert!(!sfw_pref.contains(&"nipples".into()), "{sfw_pref:?}");
+        let nsfw_on_sfw_ask =
+            rank_community_tags_for_request_ranked("hi", &prompts, true, &[]);
+        assert!(!nsfw_on_sfw_ask.contains(&"nipples".into()), "{nsfw_on_sfw_ask:?}");
         let kit = [
             "examplechar, leotard, balcony, 1girl",
             "examplechar, leotard, standing, 1girl",
@@ -3129,13 +3142,15 @@ mod tests {
         );
         assert!(by_trigger.contains(&"leotard".into()), "{by_trigger:?}");
         assert!(!by_trigger.contains(&"nipples".into()), "{by_trigger:?}");
-        let negs = community_shared_negative_tags_for_request(
+        let negs = community_shared_negative_tags_for_request_ranked(
             "another one, nude, 1girl",
             &[
                 ("examplechar, nude, 1girl", "clothed, text"),
                 ("examplechar, nude, nipples", "clothed, watermark"),
                 ("examplechar, leotard, balcony", "nsfw, nude"),
             ],
+            true,
+            &[],
         );
         assert!(negs.contains(&"clothed".into()), "{negs:?}");
         assert!(!negs.contains(&"nsfw".into()), "{negs:?}");
