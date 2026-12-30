@@ -3247,14 +3247,13 @@ mod tests {
         );
         assert!(!iterate_q.contains("balcony"), "{iterate_q}");
         assert!(iterate_q.contains("nude"), "{iterate_q}");
-        let iterate_tags = rank_community_tags_for_request_ranked(
-            iterate_q,
-            &prompts,
-            true,
-            &["examplechar"],
-        );
+        let iterate_tags =
+            rank_community_tags_for_request_ranked(iterate_q, &prompts, true, &["examplechar"]);
         assert!(iterate_tags.contains(&"nipples".into()), "{iterate_tags:?}");
-        assert!(!iterate_tags.contains(&"leotard".into()), "{iterate_tags:?}");
+        assert!(
+            !iterate_tags.contains(&"leotard".into()),
+            "{iterate_tags:?}"
+        );
     }
 
     #[test]
