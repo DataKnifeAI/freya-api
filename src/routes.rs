@@ -7971,14 +7971,6 @@ fn fam_label_fallback(fam: &crate::genmeta::FamilyDefault) -> String {
 }
 
 async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<serde_json::Value> {
-    {
-        let alignment = state.config.read().await.alignment_prefs();
-        if !crate::router::adult_prompt_allowed(&alignment, &req.prompt) {
-            return Err(ApiError::Msg(
-                crate::router::ADULT_SETTING_REQUIRED.to_string(),
-            ));
-        }
-    }
     let client_size = req.size.clone();
     req.loras = session_lora_pins(std::mem::take(&mut req.loras));
     let styles = styles::load_styles(&state.packs_dir)
@@ -8030,6 +8022,15 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         && local_worker_ready(state).await
     {
         req.backend = Some("local".into());
+    }
+
+    if req.backend.as_deref() == Some("local") {
+        let alignment = state.config.read().await.alignment_prefs();
+        if !crate::router::adult_prompt_allowed(&alignment, &req.prompt) {
+            return Err(ApiError::Msg(
+                crate::router::ADULT_SETTING_REQUIRED.to_string(),
+            ));
+        }
     }
 
     let style_size = if client_size.is_none() {

@@ -297,7 +297,7 @@ pub fn rank_community_tags_for_request_ranked(
     extra_triggers: &[&str],
 ) -> Vec<String> {
     let selected = select_community_prompts(request, prompts, allow_adult, extra_triggers);
-    let min = if prompt_looks_adult(request) {
+    let min = if allow_adult && prompt_looks_adult(request) {
         1
     } else if selected.len() >= 2 {
         2
