@@ -356,7 +356,7 @@ fn select_community_prompts<'a>(
     }
 }
 
-fn fallback_community_prompts<'a>(request: &str, pool: &'a [&str]) -> Vec<&'a str> {
+fn fallback_community_prompts<'a>(request: &str, pool: &[&'a str]) -> Vec<&'a str> {
     if prompt_looks_adult(request) {
         pool.to_vec()
     } else {
