@@ -317,7 +317,7 @@ fn select_community_prompts<'a>(
         return Vec::new();
     }
     let request_adult = prompt_looks_adult(request);
-    let pool: Vec<&str> = if allow_adult || request_adult {
+    let pool: Vec<&str> = if allow_adult {
         prompts.to_vec()
     } else {
         prompts
@@ -326,7 +326,7 @@ fn select_community_prompts<'a>(
             .filter(|p| !prompt_looks_adult(p))
             .collect()
     };
-    let pool: Vec<&str> = if request_adult {
+    let pool: Vec<&str> = if allow_adult && request_adult {
         let adult: Vec<&str> = pool
             .iter()
             .copied()
@@ -3182,7 +3182,7 @@ mod tests {
     }
 
     #[test]
-    fn nude_request_pulls_community_anatomy_even_when_pref_is_off() {
+    fn nude_request_pulls_community_anatomy_when_pref_is_on() {
         let prompts = [
             "examplechar, nude, nipples, navel, 1girl",
             "examplechar, nude, nipples, 1girl, looking at viewer",
@@ -3191,11 +3191,18 @@ mod tests {
         let tags = rank_community_tags_for_request_ranked(
             "another one, nude, 1girl, solo",
             &prompts,
-            false,
+            true,
             &["examplechar"],
         );
         assert!(tags.contains(&"nipples".into()), "{tags:?}");
         assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+        let blocked = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &prompts,
+            false,
+            &["examplechar"],
+        );
+        assert!(!blocked.contains(&"nipples".into()), "{blocked:?}");
     }
 
     #[test]

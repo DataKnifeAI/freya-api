@@ -7971,6 +7971,14 @@ fn fam_label_fallback(fam: &crate::genmeta::FamilyDefault) -> String {
 }
 
 async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<serde_json::Value> {
+    {
+        let alignment = state.config.read().await.alignment_prefs();
+        if !crate::router::adult_prompt_allowed(&alignment, &req.prompt) {
+            return Err(ApiError::Msg(
+                crate::router::ADULT_SETTING_REQUIRED.to_string(),
+            ));
+        }
+    }
     let client_size = req.size.clone();
     req.loras = session_lora_pins(std::mem::take(&mut req.loras));
     let styles = styles::load_styles(&state.packs_dir)
@@ -8107,7 +8115,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
             system.push_str(&pool.0.join(", "));
             system.push_str(
-                ". Weight tags that match the user's words and the pin's trigger words. Studio Show NSFW / uncensored is the adult preference — not a hard SFW/NSFW split. They can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
+                ". When Show NSFW or uncensored is on, a nude ask should include anatomy tags from matching community posts. Weight tags that match the user's words and the pin's trigger words. They can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
             );
         }
         let or = state.openrouter.read().await;
@@ -9454,8 +9462,7 @@ async fn community_shared_tags_for_pins(
         return (Vec::new(), Vec::new());
     };
     let prefs = state.config.read().await.alignment_prefs();
-    let request_adult = crate::draft::scene_drops_outfit_tags(request);
-    let allow_adult = prefs.local_adult_passthrough() || request_adult;
+    let allow_adult = prefs.local_adult_passthrough();
     let extra: Vec<&str> = pinned
         .iter()
         .filter_map(|l| l.trigger_word.as_deref())

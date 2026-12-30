@@ -979,6 +979,14 @@ pub fn local_enhance_path(
     LocalEnhancePath { adult, model }
 }
 
+/// Show NSFW / uncensored must be on before an adult scene is generated.
+pub fn adult_prompt_allowed(alignment: &AlignmentPrefs, prompt: &str) -> bool {
+    !prompt_is_adult_scene(prompt) || alignment.local_adult_passthrough()
+}
+
+pub const ADULT_SETTING_REQUIRED: &str =
+    "Show NSFW or uncensored alignment is off. Turn it on in Settings to generate this scene.";
+
 /// Uncensored Auto chat cell for a local adult rewrite (matrix, not the pin).
 pub fn local_adult_matrix_model(privacy: &PrivacyPrefs, fallbacks: &AutoFallbacksPrefs) -> String {
     crate::auto_matrix::model_for(
@@ -2061,6 +2069,10 @@ mod tests {
         let gated = local_enhance_path(scene, &balanced, None, &privacy, &medium);
         assert!(!gated.adult);
         assert_eq!(gated.model, "deepseek/deepseek-v4-pro");
+        assert!(!adult_prompt_allowed(&balanced, scene));
+        assert!(adult_prompt_allowed(&unc, scene));
+        assert!(adult_prompt_allowed(&show, scene));
+        assert!(adult_prompt_allowed(&balanced, barn));
 
         let pinned = local_enhance_path(
             barn,
