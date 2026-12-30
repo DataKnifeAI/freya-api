@@ -2193,18 +2193,8 @@ fn extra_is_identity(token: &str) -> bool {
         return true;
     }
     const MARK: &[&str] = &[
-        "cyclops",
-        "lipstick",
-        "makeup",
-        "scar",
-        "tattoo",
-        "horns",
-        "eyepatch",
-        "freckles",
-        "mole",
-        "one-eye",
-        "one eyed",
-        "one eye",
+        "cyclops", "lipstick", "makeup", "scar", "tattoo", "horns", "eyepatch", "freckles", "mole",
+        "one-eye", "one eyed", "one eye",
     ];
     let t = token.trim().to_ascii_lowercase();
     MARK.iter().any(|m| {
