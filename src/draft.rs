@@ -1878,6 +1878,10 @@ fn plain_subject_phrase(text: &str) -> Option<String> {
             {
                 continue;
             }
+            // "feet out of frame" is a camera tag, not "a picture of frame".
+            if lower[..idx].trim_end().ends_with("out") {
+                continue;
+            }
             let phrase = words.join(" ");
             if phrase.starts_with("example-") {
                 continue;
