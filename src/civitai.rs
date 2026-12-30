@@ -401,6 +401,16 @@ fn prompt_has_word(prompt: &str, word: &str) -> bool {
         .any(|w| w == word)
 }
 
+pub fn community_rank_query(prompt: &str) -> &str {
+    if let Some((head, _)) = prompt.split_once(';') {
+        let head = head.trim();
+        if !head.is_empty() && prompt_looks_adult(head) {
+            return head;
+        }
+    }
+    prompt
+}
+
 pub fn rank_community_tags_from_items(
     request: &str,
     items: &[CommunityImage],
@@ -412,7 +422,12 @@ pub fn rank_community_tags_from_items(
         .filter_map(|item| item.prompt.as_deref())
         .filter(|s| !s.trim().is_empty())
         .collect();
-    rank_community_tags_for_request_ranked(request, &prompts, allow_adult, extra_triggers)
+    rank_community_tags_for_request_ranked(
+        community_rank_query(request),
+        &prompts,
+        allow_adult,
+        extra_triggers,
+    )
 }
 
 pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
@@ -435,7 +450,12 @@ pub fn community_shared_negative_tags_from_items_for_request(
         .filter_map(|item| item.prompt.as_deref())
         .filter(|s| !s.trim().is_empty())
         .collect();
-    let selected = select_community_prompts(request, &prompts, allow_adult, extra_triggers);
+    let selected = select_community_prompts(
+        community_rank_query(request),
+        &prompts,
+        allow_adult,
+        extra_triggers,
+    );
     let prompts: Vec<&str> = items
         .iter()
         .filter(|item| {
@@ -463,7 +483,12 @@ pub fn community_shared_negative_tags_for_request_ranked(
     extra_triggers: &[&str],
 ) -> Vec<String> {
     let prompts: Vec<&str> = pairs.iter().map(|(p, _)| *p).collect();
-    let selected = select_community_prompts(request, &prompts, allow_adult, extra_triggers);
+    let selected = select_community_prompts(
+        community_rank_query(request),
+        &prompts,
+        allow_adult,
+        extra_triggers,
+    );
     let negatives: Vec<&str> = pairs
         .iter()
         .filter(|(p, _)| selected.contains(p))
@@ -3217,6 +3242,19 @@ mod tests {
             &["examplechar"],
         );
         assert!(sparse_tags.contains(&"nipples".into()), "{sparse_tags:?}");
+        let iterate_q = community_rank_query(
+            "nude, 1girl, solo, looking at viewer, cyclops; examplechar standing on a balcony, smiling, leotard",
+        );
+        assert!(!iterate_q.contains("balcony"), "{iterate_q}");
+        assert!(iterate_q.contains("nude"), "{iterate_q}");
+        let iterate_tags = rank_community_tags_for_request_ranked(
+            iterate_q,
+            &prompts,
+            true,
+            &["examplechar"],
+        );
+        assert!(iterate_tags.contains(&"nipples".into()), "{iterate_tags:?}");
+        assert!(!iterate_tags.contains(&"leotard".into()), "{iterate_tags:?}");
     }
 
     #[test]

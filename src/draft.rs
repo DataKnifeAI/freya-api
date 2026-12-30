@@ -2127,6 +2127,25 @@ pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
+fn insert_tag_after_nude(prompt: &str, tag: &str) -> String {
+    let mut parts: Vec<String> = prompt
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let idx = parts.iter().position(|p| {
+        let t = p.to_ascii_lowercase();
+        cue_word(&t, "nude") || cue_word(&t, "naked")
+    });
+    match idx {
+        Some(i) => {
+            parts.insert(i + 1, tag.trim().to_string());
+            parts.join(", ")
+        }
+        None => format!("{prompt}, {tag}"),
+    }
+}
+
 fn looks_like_wardrobe_token(token: &str) -> bool {
     const MARK: &[&str] = &[
         "leotard",
@@ -2423,6 +2442,8 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         }
         if out.is_empty() {
             out = tag.to_string();
+        } else if restrict {
+            out = insert_tag_after_nude(&out, tag);
         } else {
             out = format!("{out}, {tag}");
         }
@@ -5001,6 +5022,14 @@ mod tests {
         assert!(body_l.contains("nipples"), "{body}");
         assert!(body_l.contains("navel"), "{body}");
         assert!(!body_l.contains("leotard"), "{body}");
+        let iterate = merge_prompt_with_shared_tags(
+            "nude, 1girl, solo, looking at viewer, cyclops; examplechar standing on a balcony, smiling",
+            &["nipples".into(), "navel".into()],
+        );
+        let iterate_l = iterate.to_ascii_lowercase();
+        let nipples_at = iterate_l.find("nipples").expect(&iterate);
+        let balcony_at = iterate_l.find("balcony").expect(&iterate);
+        assert!(nipples_at < balcony_at, "{iterate}");
     }
 
     #[test]
