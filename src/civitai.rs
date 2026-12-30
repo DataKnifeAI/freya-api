@@ -3257,6 +3257,16 @@ mod tests {
     }
 
     #[test]
+    fn community_rank_query_keeps_full_prompt_for_non_adult_heads() {
+        let prompt = "1girl, smiling; examplechar on a balcony";
+        assert_eq!(community_rank_query(prompt), prompt);
+        assert_eq!(
+            community_rank_query("nude, 1girl; examplechar on a balcony"),
+            "nude, 1girl"
+        );
+    }
+
+    #[test]
     fn community_shared_prompt_tags_from_negatives() {
         let tags = community_shared_prompt_tags(&[
             "lowres, bad anatomy, jpeg artifacts",

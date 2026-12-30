@@ -2127,34 +2127,59 @@ pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
+fn anatomy_tag_duplicate(existing: &str, tag: &str) -> bool {
+    existing.eq_ignore_ascii_case(tag)
+        || phrase_present(existing, tag)
+        || phrase_present(tag, existing)
+}
+
 fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
     if tags.is_empty() {
         return prompt.to_string();
     }
-    let mut parts: Vec<String> = prompt
+    let joined = tags.join(", ");
+    // Split on ';' first so the anchor splice can never cross into the
+    // scene clause (CLIP truncates the head, so anatomy tags must stay
+    // there).
+    let (head, tail) = match prompt.split_once(';') {
+        Some((h, t)) => (h, Some(t)),
+        None => (prompt, None),
+    };
+    let mut parts: Vec<String> = head
         .split(',')
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect();
-    let idx = parts.iter().position(|p| {
+    let anchor = parts.iter().position(|p| {
         let t = p.to_ascii_lowercase();
         cue_word(&t, "nude") || cue_word(&t, "naked")
     });
-    match idx {
+    let head_out = match anchor {
         Some(i) => {
             parts.splice(i + 1..i + 1, tags.iter().cloned());
             parts.join(", ")
         }
-        // No nude anchor: keep the tags inside the head clause so CLIP
-        // truncation cannot drop them; appending at the end would put
-        // them after the ';' scene remainder.
-        None => {
-            let joined = tags.join(", ");
-            match prompt.split_once(';') {
-                Some((head, tail)) => format!("{head}, {joined}; {}", tail.trim_start()),
-                None => format!("{joined}, {prompt}"),
+        // No anchor in the head clause: keep the tags inside the head
+        // rather than appending past the ';'.
+        None if tail.is_none() => {
+            let prompt = prompt.trim();
+            if prompt.is_empty() {
+                joined
+            } else {
+                format!("{joined}, {prompt}")
             }
         }
+        None => {
+            if head.trim().is_empty() {
+                joined
+            } else {
+                format!("{}, {}", head.trim(), joined)
+            }
+        }
+    };
+    match tail {
+        Some(t) if !t.trim().is_empty() => format!("{head_out}; {}", t.trim_start()),
+        _ => head_out,
     }
 }
 
@@ -2458,7 +2483,7 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         } else if restrict {
             // Defer so the whole anatomy block lands after the nude anchor
             // in input order (one splice keeps it ahead of CLIP truncation).
-            if !anatomy.iter().any(|t| t == tag) {
+            if !anatomy.iter().any(|t| anatomy_tag_duplicate(t, tag)) {
                 anatomy.push(tag.to_string());
             }
         } else {
@@ -5072,6 +5097,32 @@ mod tests {
         assert_eq!(out, "nipples, 1girl, balcony");
         let out = insert_tags_after_nude("1girl, balcony", &[]);
         assert_eq!(out, "1girl, balcony");
+    }
+
+    #[test]
+    fn insert_tags_after_nude_never_splices_past_the_semicolon() {
+        let tags = vec!["nipples".to_string()];
+        // Anchor shares its comma part with the scene clause.
+        let out = insert_tags_after_nude("nude examplechar; smiling, outdoors", &tags);
+        assert_eq!(out, "nude examplechar, nipples; smiling, outdoors");
+        // Anchor only exists in the scene clause: tags still stay in head.
+        let out = insert_tags_after_nude("1girl, balcony; nude examplechar", &tags);
+        assert_eq!(out, "1girl, balcony, nipples; nude examplechar");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_keeps_fallback_anatomy_in_head_clause() {
+        let out = merge_prompt_with_shared_tags(
+            "1girl, balcony; nude examplechar smiling",
+            &["nipples".into(), "navel".into()],
+        );
+        let semi = out.find(';').expect(&out);
+        let lower = out.to_ascii_lowercase();
+        let nipples_at = lower.find("nipples").expect(&out);
+        let navel_at = lower.find("navel").expect(&out);
+        assert!(nipples_at < semi, "{out}");
+        assert!(navel_at < semi, "{out}");
+        assert!(nipples_at < navel_at, "{out}");
     }
 
     #[test]
