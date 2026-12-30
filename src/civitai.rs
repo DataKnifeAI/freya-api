@@ -418,7 +418,7 @@ pub fn community_shared_negative_tags_from_items_for_request(
         .filter(|item| {
             item.prompt
                 .as_deref()
-                .is_some_and(|p| selected.iter().any(|s| *s == p))
+                .is_some_and(|p| selected.contains(&p))
         })
         .filter_map(|item| item.negative_prompt.as_deref())
         .filter(|s| !s.trim().is_empty())
@@ -443,7 +443,7 @@ pub fn community_shared_negative_tags_for_request_ranked(
     let selected = select_community_prompts(request, &prompts, allow_adult, extra_triggers);
     let negatives: Vec<&str> = pairs
         .iter()
-        .filter(|(p, _)| selected.iter().any(|s| *s == *p))
+        .filter(|(p, _)| selected.contains(p))
         .map(|(_, n)| *n)
         .collect();
     community_shared_prompt_tags(&negatives)
