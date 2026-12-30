@@ -297,7 +297,7 @@ pub fn rank_community_tags_for_request_ranked(
     extra_triggers: &[&str],
 ) -> Vec<String> {
     let selected = select_community_prompts(request, prompts, allow_adult, extra_triggers);
-    let min = if prompt_looks_adult(request) && selected.len() <= 4 {
+    let min = if prompt_looks_adult(request) {
         1
     } else if selected.len() >= 2 {
         2
@@ -3203,6 +3203,20 @@ mod tests {
             &["examplechar"],
         );
         assert!(!blocked.contains(&"nipples".into()), "{blocked:?}");
+        let sparse = [
+            "examplechar, nude, 1girl",
+            "examplechar, nude, 1girl, looking at viewer",
+            "examplechar, nude, 1girl, solo",
+            "examplechar, nude, 1girl, smile",
+            "examplechar, nude, nipples, 1girl",
+        ];
+        let sparse_tags = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo",
+            &sparse,
+            true,
+            &["examplechar"],
+        );
+        assert!(sparse_tags.contains(&"nipples".into()), "{sparse_tags:?}");
     }
 
     #[test]
