@@ -1878,6 +1878,10 @@ fn plain_subject_phrase(text: &str) -> Option<String> {
             {
                 continue;
             }
+            // "feet out of frame" is a camera tag, not "a picture of frame".
+            if lower[..idx].trim_end().ends_with("out") {
+                continue;
+            }
             let phrase = words.join(" ");
             if phrase.starts_with("example-") {
                 continue;
@@ -3260,6 +3264,11 @@ mod tests {
         assert!(pin_subject_conflict("example-knight, portrait", "", &pins).is_none());
         let conflict = pin_subject_conflict("example-red-fox", "", &pins).expect("conflict");
         assert_eq!(conflict.user_subject, "example-red-fox");
+        let camera = "examplechar, 1girl, solo, grey skin, feet out of frame, standing";
+        assert!(
+            pin_subject_conflict(camera, "", &pins).is_none(),
+            "out of frame should not be a subject"
+        );
         assert_eq!(conflict.pin_subject, "example-knight");
         let question = pin_conflict_question(&conflict);
         assert_eq!(question["allowCustom"], true);
@@ -4918,6 +4927,22 @@ mod tests {
         assert!(lower.contains("full body"), "{out}");
         assert!(!lower.starts_with("examplechar body"), "{out}");
         assert!(!lower.starts_with("example runner body"), "{out}");
+    }
+
+    #[test]
+    fn parse_turn_out_of_frame_on_covering_pin_skips_lookup() {
+        let pins = vec![example_character_pin()];
+        let parsed = parse_turn(
+            "masterpiece, examplechar, 1girl, solo, grey skin, feet out of frame, standing",
+            &pins,
+            None,
+        );
+        assert_eq!(parsed.lookup, LookupIntent::Skip);
+        assert!(
+            parsed.scene.to_ascii_lowercase().contains("feet out of frame"),
+            "{}",
+            parsed.scene
+        );
     }
 
     #[test]
