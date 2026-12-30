@@ -257,8 +257,8 @@ pub fn community_shared_nude_prompt_tags(prompts: &[&str]) -> Vec<String> {
 
 fn request_shape_keys(request: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "with", "from", "this", "that", "have", "just", "very", "more", "some",
-        "into", "over", "then", "than", "also", "only", "even",
+        "with", "from", "this", "that", "have", "just", "very", "more", "some", "into", "over",
+        "then", "than", "also", "only", "even",
     ];
     request
         .to_ascii_lowercase()
@@ -2991,11 +2991,11 @@ mod tests {
         let nude = rank_community_tags_for_request("another one, nude, 1girl, solo", &prompts);
         assert!(nude.contains(&"nipples".into()), "{nude:?}");
         assert!(!nude.contains(&"leotard".into()), "{nude:?}");
-        let pose = rank_community_tags_for_request(
-            "her standing on a balcony, smiling",
-            &prompts,
+        let pose = rank_community_tags_for_request("her standing on a balcony, smiling", &prompts);
+        assert!(
+            pose.contains(&"balcony".into()) || pose.contains(&"standing".into()),
+            "{pose:?}"
         );
-        assert!(pose.contains(&"balcony".into()) || pose.contains(&"standing".into()), "{pose:?}");
         assert!(!pose.contains(&"nipples".into()), "{pose:?}");
     }
 

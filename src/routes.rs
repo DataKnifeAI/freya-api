@@ -2568,7 +2568,8 @@ async fn execute_chat_action(
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
             {
-                let (tags, negatives) = community_shared_tags_for_pins(state, pinned, &prompt).await;
+                let (tags, negatives) =
+                    community_shared_tags_for_pins(state, pinned, &prompt).await;
                 let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
                     crate::draft::merge_prompt_with_shared_tags(&prompt, &tags)
@@ -8105,7 +8106,9 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         if !pool.0.is_empty() {
             system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
             system.push_str(&pool.0.join(", "));
-            system.push_str(". Pick only tags that fit the user's request. Do not change the subject.");
+            system.push_str(
+                ". Pick only tags that fit the user's request. Do not change the subject.",
+            );
         }
         let or = state.openrouter.read().await;
         let first = path.as_ref().map(|p| p.model.as_str());
