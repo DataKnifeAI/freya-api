@@ -1898,12 +1898,6 @@ pub fn pin_subject_conflict(
     draft_prompt: &str,
     pins: &[PinHint],
 ) -> Option<PinConflict> {
-    if same_subject_follow_up_cue(message) {
-        let rest = follow_up_pose_clause(message).unwrap_or("");
-        if user_subject_token(rest).is_none() {
-            return None;
-        }
-    }
     if pinned_character_pose_turn(message, pins) {
         if draft_prompt.trim().is_empty() || pinned_character_pose_turn(draft_prompt, pins) {
             return None;
@@ -2566,7 +2560,10 @@ fn scene_only_for_pin(message: &str) -> bool {
 pub fn pinned_character_pose_turn(message: &str, pins: &[PinHint]) -> bool {
     let scene = strip_agent_wrappers(message);
     pins.iter().any(|p| pin_character_subject(p).is_some())
-        && (scene_only_for_pin(&scene) || her_pose_follow_up(&scene))
+        && (scene_only_for_pin(&scene)
+            || her_pose_follow_up(&scene)
+            || follow_up_pose_clause(&scene)
+                .is_some_and(|rest| user_subject_token(rest).is_none()))
 }
 
 fn chat_or_tool_or_iterate(message: &str) -> bool {
