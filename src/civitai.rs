@@ -316,8 +316,8 @@ pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<S
 }
 
 fn prompt_has_any_key(prompt: &str, keys: &[String]) -> bool {
-    let words: Vec<&str> = prompt
-        .to_ascii_lowercase()
+    let lower = prompt.to_ascii_lowercase();
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
