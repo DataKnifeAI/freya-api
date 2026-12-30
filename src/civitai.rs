@@ -231,10 +231,21 @@ pub fn community_shared_tags_from_items(items: &[CommunityImage]) -> Vec<String>
 }
 
 fn prompt_looks_nude(prompt: &str) -> bool {
+    prompt_has_words(prompt, &["nude", "naked"])
+}
+
+fn prompt_looks_adult(prompt: &str) -> bool {
+    prompt_has_words(
+        prompt,
+        &["nude", "naked", "nsfw", "sex", "porn", "uncensored"],
+    )
+}
+
+fn prompt_has_words(prompt: &str, words: &[&str]) -> bool {
     prompt
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| w == "nude" || w == "naked")
+        .any(|w| words.contains(&w))
 }
 
 pub fn community_shared_tags_from_nude_items(items: &[CommunityImage]) -> Vec<String> {
@@ -268,23 +279,32 @@ fn request_shape_keys(request: &str) -> Vec<String> {
         .collect()
 }
 
-/// Tags that show up on community posts similar to this request (not a fixed list).
+/// First-pass prior: NSFW asks use nude community posts; SFW asks never mix those in.
+/// Follow-up lines (another one, nude / add …) change the ask and therefore the pool.
 pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<String> {
     if prompts.is_empty() {
         return Vec::new();
     }
-    let subset: Vec<&str> = if prompt_looks_nude(request) {
-        prompts
-            .iter()
-            .copied()
-            .filter(|p| prompt_looks_nude(p))
-            .collect()
+    let adult_ask = prompt_looks_adult(request);
+    let lane: Vec<&str> = prompts
+        .iter()
+        .copied()
+        .filter(|p| prompt_looks_adult(p) == adult_ask)
+        .collect();
+    let lane = if lane.is_empty() {
+        // No matching lane yet — do not cross SFW/NSFW to fill.
+        return Vec::new();
+    } else {
+        lane
+    };
+    let subset: Vec<&str> = if adult_ask {
+        lane.clone()
     } else {
         let keys = request_shape_keys(request);
         if keys.is_empty() {
-            prompts.to_vec()
+            lane.clone()
         } else {
-            let hit: Vec<&str> = prompts
+            let hit: Vec<&str> = lane
                 .iter()
                 .copied()
                 .filter(|p| {
@@ -295,16 +315,11 @@ pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<S
             if hit.len() >= 2 {
                 hit
             } else {
-                prompts.to_vec()
+                lane.clone()
             }
         }
     };
-    let use_prompts = if subset.len() >= 2 {
-        subset
-    } else {
-        prompts.to_vec()
-    };
-    community_shared_prompt_tags(&use_prompts)
+    community_shared_prompt_tags(&subset)
 }
 
 pub fn rank_community_tags_from_items(request: &str, items: &[CommunityImage]) -> Vec<String> {
@@ -2997,6 +3012,11 @@ mod tests {
             "{pose:?}"
         );
         assert!(!pose.contains(&"nipples".into()), "{pose:?}");
+        let sfw_empty_keys = rank_community_tags_for_request("hi", &prompts);
+        assert!(
+            !sfw_empty_keys.contains(&"nipples".into()),
+            "{sfw_empty_keys:?}"
+        );
     }
 
     #[test]

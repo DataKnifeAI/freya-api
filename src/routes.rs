@@ -8107,7 +8107,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
             system.push_str(&pool.0.join(", "));
             system.push_str(
-                ". Pick only tags that fit the user's request. Do not change the subject.",
+                ". First pass stays in the SFW or NSFW lane of the user's ask; they can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
             );
         }
         let or = state.openrouter.read().await;
