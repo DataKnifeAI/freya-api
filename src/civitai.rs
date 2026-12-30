@@ -3126,9 +3126,11 @@ mod tests {
             "{pose:?}"
         );
         assert!(!pose.contains(&"nipples".into()), "{pose:?}");
-        let nsfw_on_sfw_ask =
-            rank_community_tags_for_request_ranked("hi", &prompts, true, &[]);
-        assert!(!nsfw_on_sfw_ask.contains(&"nipples".into()), "{nsfw_on_sfw_ask:?}");
+        let nsfw_on_sfw_ask = rank_community_tags_for_request_ranked("hi", &prompts, true, &[]);
+        assert!(
+            !nsfw_on_sfw_ask.contains(&"nipples".into()),
+            "{nsfw_on_sfw_ask:?}"
+        );
         let kit = [
             "examplechar, leotard, balcony, 1girl",
             "examplechar, leotard, standing, 1girl",
