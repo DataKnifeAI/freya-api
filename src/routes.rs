@@ -9454,7 +9454,8 @@ async fn community_shared_tags_for_pins(
         return (Vec::new(), Vec::new());
     };
     let prefs = state.config.read().await.alignment_prefs();
-    let allow_adult = prefs.local_adult_passthrough();
+    let request_adult = crate::draft::scene_drops_outfit_tags(request);
+    let allow_adult = prefs.local_adult_passthrough() || request_adult;
     let extra: Vec<&str> = pinned
         .iter()
         .filter_map(|l| l.trigger_word.as_deref())
