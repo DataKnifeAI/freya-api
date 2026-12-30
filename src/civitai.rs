@@ -255,6 +255,67 @@ pub fn community_shared_nude_prompt_tags(prompts: &[&str]) -> Vec<String> {
     community_shared_prompt_tags(&nude)
 }
 
+fn request_shape_keys(request: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "with", "from", "this", "that", "have", "just", "very", "more", "some",
+        "into", "over", "then", "than", "also", "only", "even",
+    ];
+    request
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 4 && !STOP.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Tags that show up on community posts similar to this request (not a fixed list).
+pub fn rank_community_tags_for_request(request: &str, prompts: &[&str]) -> Vec<String> {
+    if prompts.is_empty() {
+        return Vec::new();
+    }
+    let subset: Vec<&str> = if prompt_looks_nude(request) {
+        prompts
+            .iter()
+            .copied()
+            .filter(|p| prompt_looks_nude(p))
+            .collect()
+    } else {
+        let keys = request_shape_keys(request);
+        if keys.is_empty() {
+            prompts.to_vec()
+        } else {
+            let hit: Vec<&str> = prompts
+                .iter()
+                .copied()
+                .filter(|p| {
+                    let pl = p.to_ascii_lowercase();
+                    keys.iter().any(|k| pl.contains(k.as_str()))
+                })
+                .collect();
+            if hit.len() >= 2 {
+                hit
+            } else {
+                prompts.to_vec()
+            }
+        }
+    };
+    let use_prompts = if subset.len() >= 2 {
+        subset
+    } else {
+        prompts.to_vec()
+    };
+    community_shared_prompt_tags(&use_prompts)
+}
+
+pub fn rank_community_tags_from_items(request: &str, items: &[CommunityImage]) -> Vec<String> {
+    let prompts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.prompt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    rank_community_tags_for_request(request, &prompts)
+}
+
 pub fn community_shared_negative_tags_from_items(items: &[CommunityImage]) -> Vec<String> {
     let prompts: Vec<&str> = items
         .iter()
@@ -2917,6 +2978,25 @@ mod tests {
         assert!(tags.contains(&"nipples".into()), "{tags:?}");
         assert!(tags.contains(&"examplechar".into()), "{tags:?}");
         assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn rank_community_tags_for_request_follows_the_ask() {
+        let prompts = [
+            "examplechar, nude, nipples, navel, 1girl, looking at viewer",
+            "examplechar, nude, nipples, 1girl, masterpiece",
+            "examplechar, leotard, balcony, standing, smiling, 1girl",
+            "examplechar, dress, balcony, standing, looking at viewer",
+        ];
+        let nude = rank_community_tags_for_request("another one, nude, 1girl, solo", &prompts);
+        assert!(nude.contains(&"nipples".into()), "{nude:?}");
+        assert!(!nude.contains(&"leotard".into()), "{nude:?}");
+        let pose = rank_community_tags_for_request(
+            "her standing on a balcony, smiling",
+            &prompts,
+        );
+        assert!(pose.contains(&"balcony".into()) || pose.contains(&"standing".into()), "{pose:?}");
+        assert!(!pose.contains(&"nipples".into()), "{pose:?}");
     }
 
     #[test]
