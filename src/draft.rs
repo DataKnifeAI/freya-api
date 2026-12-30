@@ -1899,7 +1899,10 @@ pub fn pin_subject_conflict(
     pins: &[PinHint],
 ) -> Option<PinConflict> {
     if same_subject_follow_up_cue(message) {
-        return None;
+        let rest = follow_up_pose_clause(message).unwrap_or("");
+        if user_subject_token(rest).is_none() {
+            return None;
+        }
     }
     if pinned_character_pose_turn(message, pins) {
         if draft_prompt.trim().is_empty() || pinned_character_pose_turn(draft_prompt, pins) {
@@ -3306,6 +3309,13 @@ mod tests {
             &pins,
         )
         .is_none());
+        let competing = pin_subject_conflict(
+            "another one, example-red-fox on the balcony",
+            "example-knight standing on a balcony, smiling, full body",
+            &pins,
+        )
+        .expect("named subject after another one still conflicts");
+        assert_eq!(competing.user_subject, "example-red-fox");
         assert!(pin_subject_conflict(
             "the rooftop at night with city lights",
             "example-knight standing on a rooftop",
