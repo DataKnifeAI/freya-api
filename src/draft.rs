@@ -2560,7 +2560,9 @@ fn scene_only_for_pin(message: &str) -> bool {
 pub fn pinned_character_pose_turn(message: &str, pins: &[PinHint]) -> bool {
     let scene = strip_agent_wrappers(message);
     pins.iter().any(|p| pin_character_subject(p).is_some())
-        && (scene_only_for_pin(&scene) || her_pose_follow_up(&scene))
+        && (scene_only_for_pin(&scene)
+            || her_pose_follow_up(&scene)
+            || follow_up_pose_clause(&scene).is_some_and(|rest| user_subject_token(rest).is_none()))
 }
 
 fn chat_or_tool_or_iterate(message: &str) -> bool {
@@ -3297,6 +3299,19 @@ mod tests {
         assert!(pin_subject_conflict(pose, "", &pins).is_none());
         assert!(pin_subject_conflict("her sitting on the railing", "", &pins).is_none());
         assert!(pin_subject_conflict("naked fingering herself", "", &pins).is_none());
+        assert!(pin_subject_conflict(
+            "another one, nude, 1girl, solo, looking at viewer",
+            "example-knight standing on a balcony, smiling, full body",
+            &pins,
+        )
+        .is_none());
+        let competing = pin_subject_conflict(
+            "another one, example-red-fox on the balcony",
+            "example-knight standing on a balcony, smiling, full body",
+            &pins,
+        )
+        .expect("named subject after another one still conflicts");
+        assert_eq!(competing.user_subject, "example-red-fox");
         assert!(pin_subject_conflict(
             "the rooftop at night with city lights",
             "example-knight standing on a rooftop",
