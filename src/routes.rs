@@ -8107,7 +8107,7 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
             system.push_str("\nCommunity posts for this LoRA that match the request often use: ");
             system.push_str(&pool.0.join(", "));
             system.push_str(
-                ". First pass stays in the SFW or NSFW lane of the user's ask; they can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
+                ". Weight tags that match the user's words and the pin's trigger words. Studio Show NSFW / uncensored is the adult preference — not a hard SFW/NSFW split. They can add or drop tags in a follow-up. Pick only tags that fit. Do not change the subject.",
             );
         }
         let or = state.openrouter.read().await;
@@ -9453,12 +9453,17 @@ async fn community_shared_tags_for_pins(
     }) else {
         return (Vec::new(), Vec::new());
     };
-    let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
+    let prefs = state.config.read().await.alignment_prefs();
+    let allow_adult = prefs.local_adult_passthrough();
+    let extra: Vec<&str> = pinned
+        .iter()
+        .filter_map(|l| l.trigger_word.as_deref())
+        .collect();
     match load_community_images(
         state,
         pin.model_id.filter(|n| *n > 0),
         pin.version_id.filter(|n| *n > 0),
-        allow_nsfw,
+        prefs.allow_nsfw_local,
         12,
         None,
         None,
@@ -9468,10 +9473,17 @@ async fn community_shared_tags_for_pins(
     .await
     {
         Ok(page) => (
-            crate::civitai::rank_community_tags_from_items(request, &page.items),
+            crate::civitai::rank_community_tags_from_items(
+                request,
+                &page.items,
+                allow_adult,
+                &extra,
+            ),
             crate::civitai::community_shared_negative_tags_from_items_for_request(
                 request,
                 &page.items,
+                allow_adult,
+                &extra,
             ),
         ),
         Err(_) => (Vec::new(), Vec::new()),
