@@ -14,8 +14,8 @@ const DEFAULT_TTL: u64 = 900;
 
 struct CacheInner {
     json_url: String,
-    matrix: TagMatrix,
-    fetched_at: Instant,
+    matrix: Option<TagMatrix>,
+    last_attempt: Instant,
 }
 
 static CACHE: Mutex<Option<CacheInner>> = Mutex::new(None);
@@ -194,10 +194,20 @@ async fn latest_release_json_url(client: &reqwest::Client) -> Option<String> {
         .json()
         .await
         .ok()?;
-    if rel.tag_name.trim().is_empty() {
+    if !valid_release_tag(&rel.tag_name) {
         return None;
     }
     Some(json_url_for_tag(&rel.tag_name))
+}
+
+fn valid_release_tag(tag: &str) -> bool {
+    let tag = tag.trim();
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.contains('/')
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 async fn resolve_json_url(client: &reqwest::Client, configured: &str) -> Option<String> {
@@ -209,20 +219,54 @@ async fn resolve_json_url(client: &reqwest::Client, configured: &str) -> Option<
     }
 }
 
+fn mark_attempt(json_url: &str) {
+    let now = Instant::now();
+    if let Ok(mut g) = CACHE.lock() {
+        if let Some(inner) = g.as_mut() {
+            inner.last_attempt = now;
+            if !json_url.is_empty() {
+                inner.json_url = json_url.to_string();
+            }
+        } else {
+            *g = Some(CacheInner {
+                json_url: json_url.to_string(),
+                matrix: None,
+                last_attempt: now,
+            });
+        }
+    }
+}
+
 async fn fetch_into_cache(configured: &str) -> Option<TagMatrix> {
-    let client = http_client()?;
-    let json_url = resolve_json_url(&client, configured).await?;
-    let resp = client.get(&json_url).send().await.ok()?;
+    let Some(client) = http_client() else {
+        mark_attempt("");
+        return None;
+    };
+    let Some(json_url) = resolve_json_url(&client, configured).await else {
+        mark_attempt("");
+        return None;
+    };
+    let Ok(resp) = client.get(&json_url).send().await else {
+        mark_attempt(&json_url);
+        return None;
+    };
     if !resp.status().is_success() {
+        mark_attempt(&json_url);
         return None;
     }
-    let text = resp.text().await.ok()?;
-    let matrix: TagMatrix = serde_json::from_str(&text).ok()?;
+    let Ok(text) = resp.text().await else {
+        mark_attempt(&json_url);
+        return None;
+    };
+    let Ok(matrix) = serde_json::from_str::<TagMatrix>(&text) else {
+        mark_attempt(&json_url);
+        return None;
+    };
     if let Ok(mut g) = CACHE.lock() {
         *g = Some(CacheInner {
             json_url,
-            matrix: matrix.clone(),
-            fetched_at: Instant::now(),
+            matrix: Some(matrix.clone()),
+            last_attempt: Instant::now(),
         });
     }
     Some(matrix)
@@ -233,13 +277,13 @@ fn cached_if_fresh(configured: &str, ttl_secs: u64) -> (Option<TagMatrix>, bool)
     let pin = configured.trim();
     if let Ok(g) = CACHE.lock() {
         if let Some(inner) = g.as_ref() {
-            let stale = inner.fetched_at.elapsed() >= ttl;
+            let stale = inner.last_attempt.elapsed() >= ttl;
             let pin_mismatch =
                 !pin.is_empty() && !pin.eq_ignore_ascii_case("latest") && pin != inner.json_url;
             if pin_mismatch {
-                return (None, true);
+                return (inner.matrix.clone(), true);
             }
-            return (Some(inner.matrix.clone()), stale);
+            return (inner.matrix.clone(), stale);
         }
     }
     (None, true)
@@ -267,13 +311,10 @@ pub fn schedule_refresh(configured: &str, ttl_secs: u64) {
 
 pub async fn load_matrix(configured: &str, ttl_secs: u64) -> Option<TagMatrix> {
     let (hit, stale) = cached_if_fresh(configured, ttl_secs);
-    if let Some(matrix) = hit {
-        if stale {
-            schedule_refresh(configured, ttl_secs);
-        }
-        return Some(matrix);
+    if stale {
+        schedule_refresh(configured, ttl_secs);
     }
-    fetch_into_cache(configured).await
+    hit
 }
 
 #[cfg(test)]
@@ -319,5 +360,8 @@ mod tests {
             json_url_for_tag("v0.1.1"),
             "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/v0.1.1/dist/freya-tags.json"
         );
+        assert!(valid_release_tag("v0.1.1"));
+        assert!(!valid_release_tag("../etc"));
+        assert!(!valid_release_tag("v1/foo"));
     }
 }
