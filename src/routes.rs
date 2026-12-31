@@ -2570,11 +2570,27 @@ async fn execute_chat_action(
             {
                 let (tags, negatives) =
                     community_shared_tags_for_pins(state, pinned, &prompt).await;
+                let mut base = prompt;
+                if !crate::router::looks_like_tag_prompt(&base.to_ascii_lowercase()) {
+                    let (tags_url, tags_ttl) = {
+                        let cfg = state.config.read().await;
+                        (cfg.tags_url.clone(), cfg.tags_refresh_secs)
+                    };
+                    if let Some(matrix) =
+                        crate::tag_roles::load_matrix(&tags_url, tags_ttl).await
+                    {
+                        if let Some(tagged) =
+                            crate::tag_roles::prompt_from_natural(&base, &matrix)
+                        {
+                            base = tagged;
+                        }
+                    }
+                }
                 let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
-                    crate::draft::merge_prompt_with_shared_tags(&prompt, &tags)
+                    crate::draft::merge_prompt_with_shared_tags(&base, &tags)
                 } else {
-                    prompt
+                    base
                 };
                 if let Some(obj) = args.as_object_mut() {
                     obj.insert("prompt".into(), json!(merged));

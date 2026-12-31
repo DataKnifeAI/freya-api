@@ -47,6 +47,8 @@ pub struct TagMatrix {
     pub appearance_roots: Vec<String>,
     #[serde(default)]
     pub setting_roots: Vec<String>,
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
 }
 
 fn norm(tag: &str) -> String {
@@ -189,6 +191,53 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Pull matrix tags out of a natural-language line. None if nothing matched
+/// (caller keeps the original prose).
+pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> {
+    let mut hay = request.trim().to_ascii_lowercase();
+    let mut alias_pairs: Vec<(String, String)> = matrix
+        .aliases
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_ascii_lowercase()))
+        .collect();
+    alias_pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    for (from, to) in &alias_pairs {
+        if hay.contains(from) {
+            hay = hay.replace(from, to);
+        }
+    }
+    let words: Vec<&str> = hay
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let mut hit: Option<(usize, String)> = None;
+        let max = 4.min(words.len() - i);
+        for n in (1..=max).rev() {
+            let phrase = words[i..i + n].join(" ");
+            if lookup_role(matrix, &phrase).is_some() {
+                hit = Some((n, phrase));
+                break;
+            }
+        }
+        if let Some((n, phrase)) = hit {
+            if !out.contains(&phrase) {
+                out.push(phrase);
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(", "))
+    }
 }
 
 pub fn labels_for_tags(matrix: &TagMatrix, tags: &[String]) -> HashMap<String, String> {
@@ -423,12 +472,14 @@ mod tests {
         serde_json::from_str(
             r#"{
               "by_role": {
-                "outfit": ["shirt", "bracer"],
+                "outfit": ["shirt", "bracer", "long sleeves"],
                 "body": ["navel"],
                 "count": ["1girl"],
-                "camera": ["cowboy shot"]
+                "camera": ["cowboy shot", "standing", "full body", "looking at viewer", "smirk"],
+                "setting": ["beach", "night"],
+                "act": ["kissing"]
               },
-              "colors": ["red"],
+              "colors": ["red", "blonde"],
               "garment_roots": ["shirt"],
               "counts": ["1", "2", "3"],
               "subjects": ["girl", "girls"],
@@ -437,7 +488,12 @@ mod tests {
               "sizes": ["large", "medium"],
               "body_roots": ["breasts"],
               "appearance_roots": ["hair", "eyes", "skin"],
-              "setting_roots": ["background"]
+              "setting_roots": ["background"],
+              "aliases": {
+                "smirking": "smirk",
+                "looking at the viewer": "looking at viewer",
+                "long sleeve": "long sleeves"
+              }
             }"#,
         )
         .unwrap()
@@ -500,5 +556,27 @@ mod tests {
             missing_named,
             vec!["medium breasts".to_string(), "navel".to_string()]
         );
+    }
+
+    #[test]
+    fn natural_line_becomes_matrix_tags_not_prose() {
+        let m = fixture();
+        let line = "Draw her standing on a beach at night in long sleeves, kissing, with blonde hair, smirking and looking at the viewer, full body";
+        let got = prompt_from_natural(line, &m).expect("extracted tags");
+        let lower = got.to_ascii_lowercase();
+        assert!(!lower.contains("draw her"), "{got}");
+        for want in [
+            "standing",
+            "beach",
+            "night",
+            "long sleeves",
+            "kissing",
+            "blonde hair",
+            "smirk",
+            "looking at viewer",
+            "full body",
+        ] {
+            assert!(lower.contains(want), "missing {want} in {got}");
+        }
     }
 }
