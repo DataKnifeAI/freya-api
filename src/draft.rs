@@ -2130,9 +2130,7 @@ pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
 /// Nude/naked iterate must not reuse a locked clothed-still seed unless the
 /// user asked for the same settings.
 pub fn should_refresh_seed_for_scene(prompt: &str, reuse_meta: bool) -> bool {
-    !reuse_meta
-        && !crate::genmeta::wants_reuse(prompt)
-        && scene_drops_outfit_tags(prompt)
+    !reuse_meta && !crate::genmeta::wants_reuse(prompt) && scene_drops_outfit_tags(prompt)
 }
 
 fn anatomy_tag_duplicate(existing: &str, tag: &str) -> bool {
