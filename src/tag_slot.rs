@@ -113,6 +113,7 @@ fn keep_community_tag(
     match label {
         "drop" => false,
         "count" | "camera" | "setting" => true,
+        "act" => prompt_looks_adult(request) || !prompt_looks_adult(t),
         "outfit" => !(scene_drops_outfit_tags(request) || looks_like_wardrobe_token(request)),
         "body" => prompt_looks_adult(request) || scene_drops_outfit_tags(request),
         "identity" => covering_pin,
@@ -341,5 +342,24 @@ mod tests {
             false,
         );
         assert!(only_id.is_empty(), "{only_id:?}");
+    }
+
+    #[test]
+    fn apply_slot_labels_sfw_keeps_kiss_drops_adult_act() {
+        let tags = vec!["kissing".into(), "sex".into(), "cowboy shot".into()];
+        let map = labels(&[
+            ("kissing", "act"),
+            ("sex", "act"),
+            ("cowboy shot", "camera"),
+        ]);
+        let sfw = apply_slot_labels("standing, looking at viewer, 1girl, solo", &tags, &map);
+        let s = sfw.join(", ").to_ascii_lowercase();
+        assert!(s.contains("kissing"), "{sfw:?}");
+        assert!(s.contains("cowboy shot"), "{sfw:?}");
+        assert!(!s.contains("sex"), "{sfw:?}");
+        let adult = apply_slot_labels("nude, 1girl, solo", &tags, &map);
+        let a = adult.join(", ").to_ascii_lowercase();
+        assert!(a.contains("kissing"), "{adult:?}");
+        assert!(a.contains("sex"), "{adult:?}");
     }
 }
