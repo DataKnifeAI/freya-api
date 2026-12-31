@@ -2571,6 +2571,8 @@ async fn execute_chat_action(
                 let (tags, negatives) =
                     community_shared_tags_for_pins(state, pinned, &prompt).await;
                 let mut base = prompt;
+                // Tag-soup stays as written. Prose is rewritten to matrix tags so
+                // CLIP is not spent on "Draw her standing on a beach…".
                 if !crate::router::looks_like_tag_prompt(&base.to_ascii_lowercase()) {
                     let (tags_url, tags_ttl) = {
                         let cfg = state.config.read().await;

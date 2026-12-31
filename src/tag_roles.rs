@@ -293,7 +293,7 @@ pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> 
             i += 1;
         }
     }
-    if out.is_empty() {
+    if out.len() < 2 {
         None
     } else {
         Some(out.join(", "))
@@ -638,5 +638,9 @@ mod tests {
         ] {
             assert!(lower.contains(want), "missing {want} in {got}");
         }
+        assert!(
+            prompt_from_natural("just standing around maybe", &m).is_none(),
+            "one incidental camera word must not replace the line"
+        );
     }
 }
