@@ -43,6 +43,8 @@ pub struct TagMatrix {
     pub sizes: Vec<String>,
     #[serde(default)]
     pub body_roots: Vec<String>,
+    #[serde(default)]
+    pub appearance_roots: Vec<String>,
 }
 
 fn norm(tag: &str) -> String {
@@ -150,6 +152,22 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
             let first = head.split(sep).next().unwrap_or("");
             if sizes.contains(first) && body_roots.contains(last) {
                 return Some("body".into());
+            }
+        }
+    }
+    let colors = set_of(&matrix.colors);
+    let appear = set_of(&matrix.appearance_roots);
+    if words.len() == 2 && colors.contains(&norm(words[0])) && appear.contains(&norm(words[1])) {
+        return Some("identity".into());
+    }
+    for sep in ['_', '-'] {
+        if let Some((head, last)) = unders.rsplit_once(sep) {
+            if head.is_empty() || last.is_empty() {
+                continue;
+            }
+            let first = head.split(sep).next().unwrap_or("");
+            if colors.contains(&norm(first)) && appear.contains(&norm(last)) {
+                return Some("identity".into());
             }
         }
     }
@@ -400,7 +418,8 @@ mod tests {
               "keys": ["score"],
               "values": ["9"],
               "sizes": ["large", "medium"],
-              "body_roots": ["breasts"]
+              "body_roots": ["breasts"],
+              "appearance_roots": ["hair", "eyes"]
             }"#,
         )
         .unwrap()
@@ -414,6 +433,10 @@ mod tests {
         assert_eq!(lookup_role(&m, "red_shirt").as_deref(), Some("outfit"));
         assert_eq!(lookup_role(&m, "score_9").as_deref(), Some("quality"));
         assert_eq!(lookup_role(&m, "large breasts").as_deref(), Some("body"));
+        assert_eq!(lookup_role(&m, "red hair").as_deref(), Some("identity"));
+        assert_eq!(lookup_role(&m, "red_eyes").as_deref(), Some("identity"));
+        assert_eq!(lookup_role(&m, "Red_Hair").as_deref(), Some("identity"));
+        assert!(lookup_role(&m, "red_background").is_none());
         assert!(lookup_role(&m, "mystery").is_none());
     }
 
