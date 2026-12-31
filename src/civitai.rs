@@ -251,6 +251,23 @@ fn community_tags_by_lift(
     scored.into_iter().take(cap).map(|(t, _, _)| t).collect()
 }
 
+fn bag_complement<'a>(all: &'a [&str], selected: &[&str]) -> Vec<&'a str> {
+    let mut skip: HashMap<&str, usize> = HashMap::new();
+    for s in selected {
+        *skip.entry(*s).or_default() += 1;
+    }
+    all.iter()
+        .copied()
+        .filter(|p| match skip.get_mut(p) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
+}
+
 pub fn trigger_word_from_card(card: &Value) -> Option<String> {
     let words: Vec<String> = card
         .get("trainedWords")
@@ -353,12 +370,7 @@ pub fn rank_community_tags_for_request_ranked(
         1
     };
     let cap = if min == 1 { 48 } else { 24 };
-    let selected_set: HashSet<&str> = selected.iter().copied().collect();
-    let complement: Vec<&str> = prompts
-        .iter()
-        .copied()
-        .filter(|p| !selected_set.contains(p))
-        .collect();
+    let complement = bag_complement(prompts, &selected);
     community_tags_by_lift(&selected, &complement, min, cap)
 }
 
@@ -3349,6 +3361,16 @@ mod tests {
         assert!(tags.contains(&"nipples".into()), "{tags:?}");
         assert!(!tags.contains(&"lingerie".into()), "{tags:?}");
         assert!(!tags.contains(&"leotard".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn bag_complement_consumes_selected_occurrences_only() {
+        let nude = "examplechar, nude, 1girl, navel";
+        let clothed = "examplechar, 1girl, lingerie";
+        let all = [nude, nude, clothed];
+        let selected = [nude];
+        let rest = bag_complement(&all, &selected);
+        assert_eq!(rest, vec![nude, clothed]);
     }
 
     #[test]
