@@ -174,10 +174,7 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
         }
     }
     let settings = set_of(&matrix.setting_roots);
-    if words.len() == 2
-        && colors.contains(&norm(words[0]))
-        && settings.contains(&norm(words[1]))
-    {
+    if words.len() == 2 && colors.contains(&norm(words[0])) && settings.contains(&norm(words[1])) {
         return Some("setting".into());
     }
     for sep in ['_', '-'] {
@@ -457,7 +454,10 @@ mod tests {
         assert_eq!(lookup_role(&m, "red hair").as_deref(), Some("identity"));
         assert_eq!(lookup_role(&m, "red_eyes").as_deref(), Some("identity"));
         assert_eq!(lookup_role(&m, "Red_Hair").as_deref(), Some("identity"));
-        assert_eq!(lookup_role(&m, "red_background").as_deref(), Some("setting"));
+        assert_eq!(
+            lookup_role(&m, "red_background").as_deref(),
+            Some("setting")
+        );
         assert_eq!(lookup_role(&m, "red skin").as_deref(), Some("identity"));
         assert!(lookup_role(&m, "mystery").is_none());
     }
