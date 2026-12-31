@@ -77,7 +77,11 @@ pub fn apply_slot_labels_for(
         .cloned()
         .collect();
     if kept.is_empty() && !tags.is_empty() {
-        tags.to_vec()
+        if covering_pin {
+            tags.to_vec()
+        } else {
+            Vec::new()
+        }
     } else {
         kept
     }
@@ -303,5 +307,12 @@ mod tests {
         assert!(!lower.contains("examplechar"), "{out:?}");
         assert!(!lower.contains("cyclops"), "{out:?}");
         assert!(!lower.contains("navel"), "{out:?}");
+        let only_id = apply_slot_labels_for(
+            "a person standing on a balcony, smiling, full body",
+            &["examplechar".into(), "cyclops".into()],
+            &labels(&[("examplechar", "identity"), ("cyclops", "identity")]),
+            false,
+        );
+        assert!(only_id.is_empty(), "{only_id:?}");
     }
 }
