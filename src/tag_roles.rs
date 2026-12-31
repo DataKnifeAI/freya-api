@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const RELEASES_LATEST: &str =
-    "https://api.github.com/repos/DataKnifeAI/freya-tags/releases/latest";
+const RELEASES_LATEST: &str = "https://api.github.com/repos/DataKnifeAI/freya-tags/releases/latest";
 const RAW_TMPL: &str =
     "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/{tag}/dist/freya-tags.json";
 const DEFAULT_TTL: u64 = 900;
@@ -235,9 +234,8 @@ fn cached_if_fresh(configured: &str, ttl_secs: u64) -> (Option<TagMatrix>, bool)
     if let Ok(g) = CACHE.lock() {
         if let Some(inner) = g.as_ref() {
             let stale = inner.fetched_at.elapsed() >= ttl;
-            let pin_mismatch = !pin.is_empty()
-                && !pin.eq_ignore_ascii_case("latest")
-                && pin != inner.json_url;
+            let pin_mismatch =
+                !pin.is_empty() && !pin.eq_ignore_ascii_case("latest") && pin != inner.json_url;
             if pin_mismatch {
                 return (None, true);
             }

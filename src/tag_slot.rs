@@ -135,13 +135,12 @@ pub async fn filter_ranked_tags(
         crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
         return tags;
     }
-    let mut labels = if let Some(matrix) =
-        crate::tag_roles::load_matrix(tags_url, tags_ttl_secs).await
-    {
-        crate::tag_roles::labels_for_tags(&matrix, &tags)
-    } else {
-        HashMap::new()
-    };
+    let mut labels =
+        if let Some(matrix) = crate::tag_roles::load_matrix(tags_url, tags_ttl_secs).await {
+            crate::tag_roles::labels_for_tags(&matrix, &tags)
+        } else {
+            HashMap::new()
+        };
     let unknown: Vec<String> = tags
         .iter()
         .filter(|t| !labels.contains_key(&t.trim().to_ascii_lowercase()))
