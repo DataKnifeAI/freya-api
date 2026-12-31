@@ -200,7 +200,10 @@ fn community_shared_prompt_tags_min(prompts: &[&str], min: usize) -> Vec<String>
     }
     let mut tags: Vec<(String, usize)> = freq.into_iter().filter(|(_, n)| *n >= min).collect();
     tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    tags.into_iter().take(24).map(|(t, _)| t).collect()
+    // Adult/sparse ranking uses min=1. A 24-tag cap filled with camera/count
+    // tokens drops once-only anatomy (live nude iterate).
+    let cap = if min == 1 { 48 } else { 24 };
+    tags.into_iter().take(cap).map(|(t, _)| t).collect()
 }
 
 pub fn trigger_word_from_card(card: &Value) -> Option<String> {
@@ -3254,6 +3257,27 @@ mod tests {
             !iterate_tags.contains(&"leotard".into()),
             "{iterate_tags:?}"
         );
+    }
+
+    #[test]
+    fn nude_request_keeps_sparse_anatomy_when_camera_tags_crowd_the_cap() {
+        // Live iterate: adult posts share many camera/count tags; anatomy is on
+        // one post. take(24) by frequency used to drop nipples/navel.
+        let crowded = "examplechar, nude, 1girl, solo, looking at viewer, cowboy shot, smile, blush, standing, sitting, upper body, full body, simple background, indoors, dutch angle, from side, portrait, open mouth, head tilt, dynamic pose, white background, from behind, long hair, collarbone, teeth";
+        let prompts = [
+            crowded,
+            crowded,
+            crowded,
+            "examplechar, nude, 1girl, solo, looking at viewer, nipples, navel",
+        ];
+        let tags = rank_community_tags_for_request_ranked(
+            "nude, 1girl, solo, looking at viewer, cyclops",
+            &prompts,
+            true,
+            &["examplechar"],
+        );
+        assert!(tags.contains(&"nipples".into()), "{tags:?}");
+        assert!(tags.contains(&"navel".into()), "{tags:?}");
     }
 
     #[test]

@@ -2491,7 +2491,17 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         }
     }
     if restrict && !anatomy.is_empty() {
-        out = insert_tags_after_nude(&out, &anatomy);
+        let mut body = Vec::new();
+        let mut camera = Vec::new();
+        for tag in anatomy {
+            if extra_is_composition(&tag) {
+                camera.push(tag);
+            } else {
+                body.push(tag);
+            }
+        }
+        body.extend(camera);
+        out = insert_tags_after_nude(&out, &body);
     }
     out
 }
@@ -5086,6 +5096,32 @@ mod tests {
         let nipples_at = lower.find("nipples").expect(&out);
         assert!(navel_at < nipples_at, "{out}");
         assert!(lower.starts_with("nude, navel, nipples"), "{out}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_puts_anatomy_before_camera_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude, 1girl, solo, looking at viewer, cyclops; examplechar standing on a balcony",
+            &[
+                "cowboy shot".into(),
+                "smile".into(),
+                "simple background".into(),
+                "indoors".into(),
+                "nipples".into(),
+                "navel".into(),
+                "long hair".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        let nipples_at = lower.find("nipples").expect(&out);
+        let navel_at = lower.find("navel").expect(&out);
+        let cowboy_at = lower.find("cowboy shot").expect(&out);
+        let semi = lower.find(';').expect(&out);
+        assert!(nipples_at < cowboy_at, "{out}");
+        assert!(navel_at < cowboy_at, "{out}");
+        assert!(nipples_at < semi, "{out}");
+        assert!(lower.contains("cowboy shot"), "{out}");
+        assert!(lower.contains("long hair"), "{out}");
     }
 
     #[test]
