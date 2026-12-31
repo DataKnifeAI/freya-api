@@ -105,11 +105,8 @@ pub async fn filter_ranked_tags(
         return tags;
     }
     let model = crate::router::resolve_router_model(router_model);
-    let fut = or.chat(
-        slot_pass_system(),
-        &slot_pass_user(request, &tags),
-        Some(model.as_str()),
-    );
+    let user = slot_pass_user(request, &tags);
+    let fut = or.chat(slot_pass_system(), &user, Some(model.as_str()));
     match tokio::time::timeout(Duration::from_secs(8), fut).await {
         Ok(Ok(text)) => parse_slot_labels(&text)
             .map(|labels| apply_slot_labels(request, &tags, &labels))
