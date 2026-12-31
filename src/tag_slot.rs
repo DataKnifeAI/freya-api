@@ -156,9 +156,7 @@ pub async fn filter_ranked_tags(
             }
             apply_slot_labels_for(request, &tags, &labels, covering_pin)
         }
-        _ if !labels.is_empty() => {
-            apply_slot_labels_for(request, &tags, &labels, covering_pin)
-        }
+        _ if !labels.is_empty() => apply_slot_labels_for(request, &tags, &labels, covering_pin),
         _ => tags,
     }
 }

@@ -129,8 +129,7 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
     let sizes = set_of(&matrix.sizes);
     let body_roots = set_of(&matrix.body_roots);
     let words: Vec<&str> = raw.split_whitespace().collect();
-    if words.len() == 2 && sizes.contains(&norm(words[0])) && body_roots.contains(&norm(words[1]))
-    {
+    if words.len() == 2 && sizes.contains(&norm(words[0])) && body_roots.contains(&norm(words[1])) {
         return Some("body".into());
     }
     for sep in ['_', '-'] {
@@ -213,10 +212,7 @@ mod tests {
         assert_eq!(lookup_role(&m, "3girls").as_deref(), Some("count"));
         assert_eq!(lookup_role(&m, "red_shirt").as_deref(), Some("outfit"));
         assert_eq!(lookup_role(&m, "score_9").as_deref(), Some("quality"));
-        assert_eq!(
-            lookup_role(&m, "large breasts").as_deref(),
-            Some("body")
-        );
+        assert_eq!(lookup_role(&m, "large breasts").as_deref(), Some("body"));
         assert!(lookup_role(&m, "mystery").is_none());
     }
 }
