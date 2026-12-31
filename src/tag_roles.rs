@@ -201,22 +201,54 @@ fn exact_by_role(matrix: &TagMatrix, phrase: &str) -> bool {
 /// Pull matrix tags out of a natural-language line. None if nothing matched
 /// (caller keeps the original prose).
 pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> {
-    let mut hay = request.trim().to_ascii_lowercase();
-    let mut alias_pairs: Vec<(String, String)> = matrix
-        .aliases
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_ascii_lowercase()))
-        .collect();
-    alias_pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-    for (from, to) in &alias_pairs {
-        if hay.contains(from) {
-            hay = hay.replace(from, to);
-        }
-    }
-    let words: Vec<&str> = hay
+    let mut words: Vec<String> = request
+        .trim()
+        .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
+        .map(str::to_string)
         .collect();
+    let mut alias_pairs: Vec<(Vec<String>, Vec<String>)> = matrix
+        .aliases
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                v.to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        })
+        .collect();
+    alias_pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    let mut i = 0;
+    let mut aliased: Vec<String> = Vec::new();
+    while i < words.len() {
+        let mut hit = None;
+        for (from, to) in &alias_pairs {
+            if from.is_empty() || i + from.len() > words.len() {
+                continue;
+            }
+            if words[i..i + from.len()] == from[..] {
+                hit = Some((from.len(), to.clone()));
+                break;
+            }
+        }
+        if let Some((n, to)) = hit {
+            aliased.extend(to);
+            i += n;
+        } else {
+            aliased.push(words[i].clone());
+            i += 1;
+        }
+    }
+    words = aliased;
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < words.len() {
@@ -227,7 +259,7 @@ pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> 
             if lookup_role(matrix, &phrase).is_none() {
                 continue;
             }
-            let first = words[i];
+            let first = words[i].as_str();
             if n > 1
                 && matches!(
                     first,
