@@ -3388,7 +3388,8 @@ mod tests {
         );
         assert!(!tags.is_empty(), "{tags:?}");
         assert!(
-            tags.iter().any(|t| t == "1girl" || t == "smile" || t == "examplechar"),
+            tags.iter()
+                .any(|t| t == "1girl" || t == "smile" || t == "examplechar"),
             "{tags:?}"
         );
     }
