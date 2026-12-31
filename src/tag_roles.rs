@@ -219,17 +219,14 @@ async fn resolve_json_url(client: &reqwest::Client, configured: &str) -> Option<
     }
 }
 
-fn mark_attempt(json_url: &str) {
+fn mark_attempt() {
     let now = Instant::now();
     if let Ok(mut g) = CACHE.lock() {
         if let Some(inner) = g.as_mut() {
             inner.last_attempt = now;
-            if !json_url.is_empty() {
-                inner.json_url = json_url.to_string();
-            }
         } else {
             *g = Some(CacheInner {
-                json_url: json_url.to_string(),
+                json_url: String::new(),
                 matrix: None,
                 last_attempt: now,
             });
@@ -239,27 +236,27 @@ fn mark_attempt(json_url: &str) {
 
 async fn fetch_into_cache(configured: &str) -> Option<TagMatrix> {
     let Some(client) = http_client() else {
-        mark_attempt("");
+        mark_attempt();
         return None;
     };
     let Some(json_url) = resolve_json_url(&client, configured).await else {
-        mark_attempt("");
+        mark_attempt();
         return None;
     };
     let Ok(resp) = client.get(&json_url).send().await else {
-        mark_attempt(&json_url);
+        mark_attempt();
         return None;
     };
     if !resp.status().is_success() {
-        mark_attempt(&json_url);
+        mark_attempt();
         return None;
     }
     let Ok(text) = resp.text().await else {
-        mark_attempt(&json_url);
+        mark_attempt();
         return None;
     };
     let Ok(matrix) = serde_json::from_str::<TagMatrix>(&text) else {
-        mark_attempt(&json_url);
+        mark_attempt();
         return None;
     };
     if let Ok(mut g) = CACHE.lock() {
@@ -309,6 +306,9 @@ pub fn schedule_refresh(configured: &str, ttl_secs: u64) {
     });
 }
 
+/// Pull and cache the tag-role matrix. Never waits on GitHub: a cold miss
+/// returns None (LLM fail-open) while a background fetch fills the cache
+/// for the next request.
 pub async fn load_matrix(configured: &str, ttl_secs: u64) -> Option<TagMatrix> {
     let (hit, stale) = cached_if_fresh(configured, ttl_secs);
     if stale {
