@@ -248,6 +248,11 @@ fn community_tags_by_lift(
         })
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    if scored.is_empty() {
+        let mut tags = community_shared_prompt_tags_min(matching, min);
+        tags.truncate(cap);
+        return tags;
+    }
     scored.into_iter().take(cap).map(|(t, _, _)| t).collect()
 }
 
@@ -3371,6 +3376,21 @@ mod tests {
         let selected = [nude];
         let rest = bag_complement(&all, &selected);
         assert_eq!(rest, vec![nude, clothed]);
+    }
+
+    #[test]
+    fn lift_falls_back_when_matching_has_no_distinct_tags() {
+        let tags = community_tags_by_lift(
+            &["examplechar, 1girl, smile"],
+            &["examplechar, 1girl, smile, leotard"],
+            1,
+            24,
+        );
+        assert!(!tags.is_empty(), "{tags:?}");
+        assert!(
+            tags.iter().any(|t| t == "1girl" || t == "smile" || t == "examplechar"),
+            "{tags:?}"
+        );
     }
 
     #[test]
