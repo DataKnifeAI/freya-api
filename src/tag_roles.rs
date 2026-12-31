@@ -193,11 +193,7 @@ fn size_figure_parts(matrix: &TagMatrix, tag: &str) -> Option<(String, String)> 
 /// One size per figure root. A size the request named wins; otherwise keep the
 /// first (already lift-ranked) tag. Not a user setting — two sizes of the same
 /// figure fight in CLIP.
-pub fn collapse_size_variants(
-    request: &str,
-    tags: Vec<String>,
-    matrix: &TagMatrix,
-) -> Vec<String> {
+pub fn collapse_size_variants(request: &str, tags: Vec<String>, matrix: &TagMatrix) -> Vec<String> {
     let mut named: HashMap<String, String> = HashMap::new();
     for piece in request.split(|c: char| c == ',' || c == ';') {
         if let Some((size, root)) = size_figure_parts(matrix, piece) {
