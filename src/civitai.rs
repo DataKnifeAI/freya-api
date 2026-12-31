@@ -3334,8 +3334,7 @@ mod tests {
 
     #[test]
     fn nude_request_drops_outfit_tags_shared_with_clothed_posts() {
-        let clothed =
-            "examplechar, 1girl, looking at viewer, smile, leotard, lingerie, balcony";
+        let clothed = "examplechar, 1girl, looking at viewer, smile, leotard, lingerie, balcony";
         let nude_mix =
             "examplechar, nude, 1girl, looking at viewer, smile, lingerie, see-through, navel";
         let nude_body = "examplechar, nude, 1girl, looking at viewer, navel, nipples";
