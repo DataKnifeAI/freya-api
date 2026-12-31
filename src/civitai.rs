@@ -309,7 +309,7 @@ fn prompt_looks_nude(prompt: &str) -> bool {
     prompt_has_words(prompt, &["nude", "naked"])
 }
 
-fn prompt_looks_adult(prompt: &str) -> bool {
+pub(crate) fn prompt_looks_adult(prompt: &str) -> bool {
     prompt_has_words(
         prompt,
         &["nude", "naked", "nsfw", "sex", "porn", "uncensored"],

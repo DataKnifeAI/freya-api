@@ -2192,7 +2192,7 @@ fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
     }
 }
 
-fn looks_like_wardrobe_token(token: &str) -> bool {
+pub(crate) fn looks_like_wardrobe_token(token: &str) -> bool {
     const MARK: &[&str] = &[
         "leotard",
         "cape",

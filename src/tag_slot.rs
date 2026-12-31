@@ -4,9 +4,10 @@
 //! lingerie-tagged. This is a small LLM slot pass on the already-ranked list,
 //! not a trained tagger and not a growing wardrobe catalog. Fail open.
 
+use crate::civitai::prompt_looks_adult;
 use crate::draft::{
-    extra_is_appearance, extra_is_composition, extra_is_identity, phrase_present,
-    scene_drops_outfit_tags,
+    extra_is_appearance, extra_is_composition, extra_is_identity, looks_like_wardrobe_token,
+    phrase_present, scene_drops_outfit_tags,
 };
 use crate::openrouter::OpenRouterClient;
 use serde_json::Value;
@@ -14,11 +15,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 pub fn request_needs_slot_pass(request: &str) -> bool {
-    scene_drops_outfit_tags(request)
+    !request.trim().is_empty()
 }
 
 pub fn slot_pass_system() -> &'static str {
-    "You label Danbooru-style prompt tags for one user request. Reply with JSON only: {\"slots\": {\"<tag>\": \"outfit\"|\"body\"|\"camera\"|\"setting\"|\"identity\"}}. Outfit is clothing, underwear, or see-through the request did not ask to keep. Body is anatomy. Camera is framing, pose, or count. Setting is place or time. Identity is character marks, not clothes. Only classify tags from the user list. Do not invent tags."
+    "You label Danbooru-style prompt tags for one user request. Reply with JSON only: {\"slots\": {\"<tag>\": \"outfit\"|\"body\"|\"camera\"|\"setting\"|\"identity\"|\"drop\"}}. Outfit is clothing or underwear. Body is anatomy. Camera is framing, pose, or count. Setting is place or time. Identity is character marks, not clothes. Use drop only when a tag clearly fights this request and is not one of those slots. Only classify tags from the user list. Do not invent tags."
 }
 
 pub fn slot_pass_user(request: &str, tags: &[String]) -> String {
@@ -84,11 +85,14 @@ fn keep_community_tag(request: &str, tag: &str, labels: &HashMap<String, String>
     if extra_is_composition(t) || extra_is_identity(t) || extra_is_appearance(t) {
         return true;
     }
-    match labels
+    let label = labels
         .get(&t.to_ascii_lowercase())
         .map(String::as_str)
-    {
-        Some("outfit") => false,
+        .unwrap_or("");
+    match label {
+        "drop" => false,
+        "outfit" => !(scene_drops_outfit_tags(request) || looks_like_wardrobe_token(request)),
+        "body" => prompt_looks_adult(request) || scene_drops_outfit_tags(request),
         _ => true,
     }
 }
@@ -127,13 +131,14 @@ mod tests {
     }
 
     #[test]
-    fn nude_ask_needs_a_slot_pass_sfw_does_not() {
+    fn any_nonempty_request_needs_a_slot_pass() {
         assert!(request_needs_slot_pass(
             "another one, nude, 1girl, solo, looking at viewer"
         ));
-        assert!(!request_needs_slot_pass(
+        assert!(request_needs_slot_pass(
             "her standing on a balcony, looking at viewer, 1girl, solo, full body, smiling"
         ));
+        assert!(!request_needs_slot_pass("   "));
     }
 
     #[test]
@@ -211,5 +216,46 @@ mod tests {
         let lower = out.join(", ").to_ascii_lowercase();
         assert!(lower.contains("cowboy shot"), "{out:?}");
         assert!(!lower.contains("lingerie"), "{out:?}");
+    }
+
+    #[test]
+    fn apply_slot_labels_sfw_ask_drops_body_keeps_default_outfit() {
+        let tags = vec![
+            "navel".into(),
+            "leotard".into(),
+            "cowboy shot".into(),
+            "cyclops".into(),
+        ];
+        let map = labels(&[
+            ("navel", "body"),
+            ("leotard", "outfit"),
+            ("cowboy shot", "camera"),
+            ("cyclops", "identity"),
+        ]);
+        let out = apply_slot_labels(
+            "her standing on a balcony, looking at viewer, 1girl, solo, smiling",
+            &tags,
+            &map,
+        );
+        let lower = out.join(", ").to_ascii_lowercase();
+        assert!(lower.contains("leotard"), "{out:?}");
+        assert!(lower.contains("cowboy shot"), "{out:?}");
+        assert!(lower.contains("cyclops"), "{out:?}");
+        assert!(!lower.contains("navel"), "{out:?}");
+    }
+
+    #[test]
+    fn apply_slot_labels_named_garment_drops_other_outfit() {
+        let tags = vec!["dress".into(), "leotard".into(), "navel".into()];
+        let map = labels(&[
+            ("dress", "outfit"),
+            ("leotard", "outfit"),
+            ("navel", "body"),
+        ]);
+        let out = apply_slot_labels("examplechar in a dress, 1girl, solo", &tags, &map);
+        let lower = out.join(", ").to_ascii_lowercase();
+        assert!(lower.contains("dress"), "{out:?}");
+        assert!(!lower.contains("leotard"), "{out:?}");
+        assert!(!lower.contains("navel"), "{out:?}");
     }
 }
