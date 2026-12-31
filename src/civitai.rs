@@ -206,6 +206,51 @@ fn community_shared_prompt_tags_min(prompts: &[&str], min: usize) -> Vec<String>
     tags.into_iter().take(cap).map(|(t, _)| t).collect()
 }
 
+fn community_prompt_tag_counts(prompts: &[&str]) -> HashMap<String, usize> {
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for prompt in prompts {
+        let mut seen = HashSet::new();
+        for tag in split_community_prompt_tags(prompt) {
+            if seen.insert(tag.clone()) {
+                *freq.entry(tag).or_default() += 1;
+            }
+        }
+    }
+    freq
+}
+
+/// Tags more common in the request-matching slice than in the rest of the page.
+/// Setting is not the axis — complement is "does not match the ask."
+fn community_tags_by_lift(
+    matching: &[&str],
+    complement: &[&str],
+    min: usize,
+    cap: usize,
+) -> Vec<String> {
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    if complement.is_empty() {
+        return community_shared_prompt_tags_min(matching, min);
+    }
+    let min = min.max(1);
+    let freq_a = community_prompt_tag_counts(matching);
+    let freq_c = community_prompt_tag_counts(complement);
+    let n_a = matching.len() as f64;
+    let n_c = complement.len() as f64;
+    let mut scored: Vec<(String, f64, usize)> = freq_a
+        .into_iter()
+        .filter(|(_, n)| *n >= min)
+        .filter_map(|(tag, na)| {
+            let nc = freq_c.get(&tag).copied().unwrap_or(0);
+            let lift = (na as f64) / n_a - (nc as f64) / n_c;
+            (lift > 0.0).then_some((tag, lift, na))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    scored.into_iter().take(cap).map(|(t, _, _)| t).collect()
+}
+
 pub fn trigger_word_from_card(card: &Value) -> Option<String> {
     let words: Vec<String> = card
         .get("trainedWords")
@@ -307,7 +352,14 @@ pub fn rank_community_tags_for_request_ranked(
     } else {
         1
     };
-    community_shared_prompt_tags_min(&selected, min)
+    let cap = if min == 1 { 48 } else { 24 };
+    let selected_set: HashSet<&str> = selected.iter().copied().collect();
+    let complement: Vec<&str> = prompts
+        .iter()
+        .copied()
+        .filter(|p| !selected_set.contains(p))
+        .collect();
+    community_tags_by_lift(&selected, &complement, min, cap)
 }
 
 fn select_community_prompts<'a>(
@@ -3278,6 +3330,26 @@ mod tests {
         );
         assert!(tags.contains(&"nipples".into()), "{tags:?}");
         assert!(tags.contains(&"navel".into()), "{tags:?}");
+    }
+
+    #[test]
+    fn nude_request_drops_outfit_tags_shared_with_clothed_posts() {
+        let clothed =
+            "examplechar, 1girl, looking at viewer, smile, leotard, lingerie, balcony";
+        let nude_mix =
+            "examplechar, nude, 1girl, looking at viewer, smile, lingerie, see-through, navel";
+        let nude_body = "examplechar, nude, 1girl, looking at viewer, navel, nipples";
+        let prompts = [clothed, clothed, nude_mix, nude_body];
+        let tags = rank_community_tags_for_request_ranked(
+            "another one, nude, 1girl, solo, looking at viewer",
+            &prompts,
+            true,
+            &["examplechar"],
+        );
+        assert!(tags.contains(&"navel".into()), "{tags:?}");
+        assert!(tags.contains(&"nipples".into()), "{tags:?}");
+        assert!(!tags.contains(&"lingerie".into()), "{tags:?}");
+        assert!(!tags.contains(&"leotard".into()), "{tags:?}");
     }
 
     #[test]
