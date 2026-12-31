@@ -9486,20 +9486,29 @@ async fn community_shared_tags_for_pins(
     )
     .await
     {
-        Ok(page) => (
-            crate::civitai::rank_community_tags_from_items(
+        Ok(page) => {
+            let tags = crate::civitai::rank_community_tags_from_items(
                 request,
                 &page.items,
                 allow_adult,
                 &extra,
-            ),
-            crate::civitai::community_shared_negative_tags_from_items_for_request(
-                request,
-                &page.items,
-                allow_adult,
-                &extra,
-            ),
-        ),
+            );
+            let (client, router_model) = {
+                let or = state.openrouter.read().await;
+                (or.clone(), or.configured_router_model().to_string())
+            };
+            let tags =
+                crate::tag_slot::filter_ranked_tags(&client, &router_model, request, tags).await;
+            (
+                tags,
+                crate::civitai::community_shared_negative_tags_from_items_for_request(
+                    request,
+                    &page.items,
+                    allow_adult,
+                    &extra,
+                ),
+            )
+        }
         Err(_) => (Vec::new(), Vec::new()),
     }
 }

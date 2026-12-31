@@ -1992,7 +1992,7 @@ pub fn pin_conflict_open(draft: &GenerateDraft) -> bool {
 }
 
 /// ASCII-case-insensitive, word-boundary match (used for pin triggers and lookup skip).
-fn phrase_present(hay: &str, phrase: &str) -> bool {
+pub(crate) fn phrase_present(hay: &str, phrase: &str) -> bool {
     let hay = hay.to_ascii_lowercase();
     let phrase = phrase.to_ascii_lowercase();
     if phrase.is_empty() {
@@ -2248,12 +2248,12 @@ fn drop_wardrobe_tokens(prompt: &str) -> String {
         .join(", ")
 }
 
-fn extra_is_appearance(token: &str) -> bool {
+pub(crate) fn extra_is_appearance(token: &str) -> bool {
     let t = token.to_ascii_lowercase();
     t.contains("skin") || t.contains("hair") || t.contains("eye") || t.contains("jewel")
 }
 
-fn extra_is_identity(token: &str) -> bool {
+pub(crate) fn extra_is_identity(token: &str) -> bool {
     if extra_is_appearance(token) {
         return true;
     }
@@ -2317,7 +2317,7 @@ fn gender_count_kind(tag: &str) -> Option<CountGender> {
     }
 }
 
-fn extra_is_composition(token: &str) -> bool {
+pub(crate) fn extra_is_composition(token: &str) -> bool {
     const CAMERA: &[&str] = &[
         "solo",
         "looking at viewer",
