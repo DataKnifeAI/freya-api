@@ -1,0 +1,101 @@
+# Danbooru clothes / underwear slot. Not CLIP wardrobe MARK, not hair/jewelry/weapons.
+lingerie
+underwear
+see-through
+see-through silhouette
+underwear only
+pantyshot
+micro panties
+side-tie panties
+string panties
+crotchless
+crotchless panties
+crotchless pants
+open crotch
+bra lift
+bra pull
+panties around one leg
+panties aside
+clothes aside
+clothing aside
+undressing
+open clothes
+open shirt
+unbuttoned
+clothes lift
+shirt lift
+skirt lift
+dress lift
+revealing clothes
+cleavage cutout
+navel cutout
+covered nipples
+pasties
+nipple covers
+tape pasties
+negligee
+nightgown
+chemise
+camisole
+bustier
+corset
+garter
+garter belt
+garter straps
+fishnets
+fishnet
+pantyhose
+thighhighs
+kneehighs
+leggings
+bloomers
+buruma
+fundoshi
+sarashi
+kimono
+yukata
+hakama
+china dress
+qipao
+cheongsam
+serafuku
+school uniform
+gym uniform
+tracksuit
+jersey
+overalls
+jumpsuit
+onesie
+pajamas
+pyjamas
+bathrobe
+slingshot swimsuit
+micro bikini
+thong
+g-string
+boyshorts
+briefs
+boxer briefs
+boxers
+tabard
+capelet
+shawl
+poncho
+vest
+waistcoat
+blazer
+cardigan
+robe
+gown
+cloak
+apron
+halterneck
+off-shoulder
+detached sleeves
+strapless
+backless
+latex
+spats
+bandages
+towel
+diaper

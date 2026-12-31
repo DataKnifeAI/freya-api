@@ -7,6 +7,8 @@ use crate::genmeta::{self, GenPatch};
 use crate::router::{self, DirectMedia};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// Agent flow for one user turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2239,11 +2241,46 @@ fn looks_like_wardrobe_token(token: &str) -> bool {
     })
 }
 
+fn outfit_slot_catalog() -> &'static HashSet<String> {
+    static CATALOG: OnceLock<HashSet<String>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        include_str!("outfit_slot.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_ascii_lowercase())
+            .collect()
+    })
+}
+
+/// Outfit slot (Danbooru clothes/underwear catalog + CLIP wardrobe MARK).
+/// User-named garments stay via `phrase_present` before this runs.
+fn outfit_slot_token(token: &str) -> bool {
+    if looks_like_wardrobe_token(token) {
+        return true;
+    }
+    let t = token.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let catalog = outfit_slot_catalog();
+    if catalog.contains(&t) {
+        return true;
+    }
+    catalog.iter().any(|m| {
+        if m.contains('-') || m.contains(' ') {
+            t.contains(m.as_str())
+        } else {
+            cue_word(&t, m)
+        }
+    })
+}
+
 fn drop_wardrobe_tokens(prompt: &str) -> String {
     prompt
         .split([',', ';'])
         .map(str::trim)
-        .filter(|part| !part.is_empty() && !looks_like_wardrobe_token(part))
+        .filter(|part| !part.is_empty() && !outfit_slot_token(part))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2484,7 +2521,7 @@ pub fn merge_prompt_with_shared_tags(prompt: &str, tags: &[String]) -> String {
         if composition_conflicts(&out, tag) {
             continue;
         }
-        if restrict && looks_like_wardrobe_token(tag) {
+        if restrict && outfit_slot_token(tag) {
             continue;
         }
         if out.is_empty() {
@@ -5120,6 +5157,34 @@ mod tests {
         let nipples_at = iterate_l.find("nipples").expect(&iterate);
         let balcony_at = iterate_l.find("balcony").expect(&iterate);
         assert!(nipples_at < balcony_at, "{iterate}");
+    }
+
+    #[test]
+    fn merge_prompt_with_shared_tags_drops_outfit_slot_keeps_body_on_nude() {
+        let out = merge_prompt_with_shared_tags(
+            "nude, 1girl, solo, looking at viewer",
+            &[
+                "lingerie".into(),
+                "see-through".into(),
+                "underwear".into(),
+                "navel".into(),
+                "cowboy shot".into(),
+            ],
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{out}");
+        assert!(lower.contains("cowboy shot"), "{out}");
+        assert!(!lower.contains("lingerie"), "{out}");
+        assert!(!lower.contains("see-through"), "{out}");
+        assert!(!lower.contains("underwear"), "{out}");
+        let named = merge_prompt_with_shared_tags(
+            "nude, lingerie, 1girl, solo",
+            &["see-through".into(), "navel".into()],
+        );
+        let named_l = named.to_ascii_lowercase();
+        assert!(named_l.contains("lingerie"), "{named}");
+        assert!(named_l.contains("navel"), "{named}");
+        assert!(!named_l.contains("see-through"), "{named}");
     }
 
     #[test]
