@@ -166,7 +166,7 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
                 continue;
             }
             let first = head.split(sep).next().unwrap_or("");
-            if colors.contains(first) && appear.contains(last) {
+            if colors.contains(&norm(first)) && appear.contains(&norm(last)) {
                 return Some("identity".into());
             }
         }
@@ -435,6 +435,8 @@ mod tests {
         assert_eq!(lookup_role(&m, "large breasts").as_deref(), Some("body"));
         assert_eq!(lookup_role(&m, "red hair").as_deref(), Some("identity"));
         assert_eq!(lookup_role(&m, "red_eyes").as_deref(), Some("identity"));
+        assert_eq!(lookup_role(&m, "Red_Hair").as_deref(), Some("identity"));
+        assert!(lookup_role(&m, "red_background").is_none());
         assert!(lookup_role(&m, "mystery").is_none());
     }
 
