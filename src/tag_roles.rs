@@ -195,7 +195,7 @@ fn size_figure_parts(matrix: &TagMatrix, tag: &str) -> Option<(String, String)> 
 /// figure fight in CLIP.
 pub fn collapse_size_variants(request: &str, tags: Vec<String>, matrix: &TagMatrix) -> Vec<String> {
     let mut named: HashMap<String, String> = HashMap::new();
-    for piece in request.split(|c: char| c == ',' || c == ';') {
+    for piece in request.split([',', ';']) {
         if let Some((size, root)) = size_figure_parts(matrix, piece) {
             named.entry(root).or_insert(size);
         }
