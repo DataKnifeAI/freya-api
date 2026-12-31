@@ -2127,6 +2127,14 @@ pub fn scene_drops_outfit_tags(prompt: &str) -> bool {
     cue_word(&lower, "nude") || cue_word(&lower, "naked")
 }
 
+/// Nude/naked iterate must not reuse a locked clothed-still seed unless the
+/// user asked for the same settings.
+pub fn should_refresh_seed_for_scene(prompt: &str, reuse_meta: bool) -> bool {
+    !reuse_meta
+        && !crate::genmeta::wants_reuse(prompt)
+        && scene_drops_outfit_tags(prompt)
+}
+
 fn anatomy_tag_duplicate(existing: &str, tag: &str) -> bool {
     existing.eq_ignore_ascii_case(tag)
         || phrase_present(existing, tag)
@@ -3959,6 +3967,30 @@ mod tests {
         let balcony = p.find("balcony").expect(&p);
         assert!(cyclops < balcony, "{p}");
         assert!(lipstick < balcony, "{p}");
+    }
+
+    #[test]
+    fn nude_iterate_refreshes_locked_seed_unless_reuse_asked() {
+        assert!(should_refresh_seed_for_scene(
+            "nude, 1girl, solo, looking at viewer, cyclops; examplechar on a balcony",
+            false
+        ));
+        assert!(should_refresh_seed_for_scene(
+            "another one, nude, 1girl, solo, looking at viewer",
+            false
+        ));
+        assert!(!should_refresh_seed_for_scene(
+            "examplechar standing on a balcony, smiling",
+            false
+        ));
+        assert!(!should_refresh_seed_for_scene(
+            "another one, nude, 1girl, solo",
+            true
+        ));
+        assert!(!should_refresh_seed_for_scene(
+            "same seed, nude, 1girl, solo",
+            false
+        ));
     }
 
     #[test]
