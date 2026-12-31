@@ -2576,11 +2576,8 @@ async fn execute_chat_action(
                         let cfg = state.config.read().await;
                         (cfg.tags_url.clone(), cfg.tags_refresh_secs)
                     };
-                    if let Some(matrix) =
-                        crate::tag_roles::load_matrix(&tags_url, tags_ttl).await
-                    {
-                        if let Some(tagged) =
-                            crate::tag_roles::prompt_from_natural(&base, &matrix)
+                    if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
+                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix)
                         {
                             base = tagged;
                         }
