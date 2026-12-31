@@ -193,6 +193,15 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
     None
 }
 
+fn exact_by_role(matrix: &TagMatrix, phrase: &str) -> bool {
+    let n = norm(phrase);
+    matrix
+        .by_role
+        .values()
+        .flatten()
+        .any(|t| norm(t) == n)
+}
+
 /// Pull matrix tags out of a natural-language line. None if nothing matched
 /// (caller keeps the original prose).
 pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> {
@@ -219,10 +228,33 @@ pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> 
         let max = 4.min(words.len() - i);
         for n in (1..=max).rev() {
             let phrase = words[i..i + n].join(" ");
-            if lookup_role(matrix, &phrase).is_some() {
-                hit = Some((n, phrase));
-                break;
+            if lookup_role(matrix, &phrase).is_none() {
+                continue;
             }
+            let first = words[i];
+            if n > 1
+                && matches!(
+                    first,
+                    "a" | "an"
+                        | "the"
+                        | "in"
+                        | "on"
+                        | "at"
+                        | "with"
+                        | "and"
+                        | "for"
+                        | "to"
+                        | "of"
+                        | "her"
+                        | "his"
+                        | "from"
+                )
+                && !exact_by_role(matrix, &phrase)
+            {
+                continue;
+            }
+            hit = Some((n, phrase));
+            break;
         }
         if let Some((n, phrase)) = hit {
             if !out.contains(&phrase) {
