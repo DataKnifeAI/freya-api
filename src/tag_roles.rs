@@ -195,11 +195,7 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
 
 fn exact_by_role(matrix: &TagMatrix, phrase: &str) -> bool {
     let n = norm(phrase);
-    matrix
-        .by_role
-        .values()
-        .flatten()
-        .any(|t| norm(t) == n)
+    matrix.by_role.values().flatten().any(|t| norm(t) == n)
 }
 
 /// Pull matrix tags out of a natural-language line. None if nothing matched
