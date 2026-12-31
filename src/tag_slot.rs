@@ -135,12 +135,15 @@ pub async fn filter_ranked_tags(
         crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
         return tags;
     }
-    let mut labels =
-        if let Some(matrix) = crate::tag_roles::load_matrix(tags_url, tags_ttl_secs).await {
-            crate::tag_roles::labels_for_tags(&matrix, &tags)
-        } else {
-            HashMap::new()
-        };
+    let matrix = crate::tag_roles::load_matrix(tags_url, tags_ttl_secs).await;
+    let mut labels = matrix
+        .as_ref()
+        .map(|m| crate::tag_roles::labels_for_tags(m, &tags))
+        .unwrap_or_default();
+    let finish = |kept: Vec<String>| match matrix.as_ref() {
+        Some(m) => crate::tag_roles::collapse_size_variants(request, kept, m),
+        None => kept,
+    };
     let unknown: Vec<String> = tags
         .iter()
         .filter(|t| !labels.contains_key(&t.trim().to_ascii_lowercase()))
@@ -148,7 +151,7 @@ pub async fn filter_ranked_tags(
         .collect();
     if unknown.is_empty() {
         crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
-        return apply_slot_labels_for(request, &tags, &labels, covering_pin);
+        return finish(apply_slot_labels_for(request, &tags, &labels, covering_pin));
     }
     let model = crate::router::resolve_router_model(router_model);
     let user = slot_pass_user(request, &unknown);
@@ -158,9 +161,9 @@ pub async fn filter_ranked_tags(
             if let Some(extra) = parse_slot_labels(&text) {
                 labels.extend(extra);
             }
-            apply_slot_labels_for(request, &tags, &labels, covering_pin)
+            finish(apply_slot_labels_for(request, &tags, &labels, covering_pin))
         }
-        _ => tags,
+        _ => finish(tags),
     };
     crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
     out
