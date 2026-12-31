@@ -22,6 +22,7 @@ mod routes;
 mod state;
 mod studio;
 mod styles;
+mod tag_slot;
 mod users;
 mod worker;
 mod worker_ctl;
