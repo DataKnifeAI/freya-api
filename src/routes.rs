@@ -9497,8 +9497,17 @@ async fn community_shared_tags_for_pins(
                 let or = state.openrouter.read().await;
                 (or.clone(), or.configured_router_model().to_string())
             };
-            let tags =
-                crate::tag_slot::filter_ranked_tags(&client, &router_model, request, tags).await;
+            let covering = pin_hints(pinned)
+                .iter()
+                .any(|p| !crate::draft::pin_is_style_or_landscape(p));
+            let tags = crate::tag_slot::filter_ranked_tags(
+                &client,
+                &router_model,
+                request,
+                tags,
+                covering,
+            )
+            .await;
             (
                 tags,
                 crate::civitai::community_shared_negative_tags_from_items_for_request(

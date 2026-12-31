@@ -62,19 +62,37 @@ pub fn apply_slot_labels(
     tags: &[String],
     labels: &HashMap<String, String>,
 ) -> Vec<String> {
+    apply_slot_labels_for(request, tags, labels, true)
+}
+
+pub fn apply_slot_labels_for(
+    request: &str,
+    tags: &[String],
+    labels: &HashMap<String, String>,
+    covering_pin: bool,
+) -> Vec<String> {
     let kept: Vec<String> = tags
         .iter()
-        .filter(|tag| keep_community_tag(request, tag, labels))
+        .filter(|tag| keep_community_tag(request, tag, labels, covering_pin))
         .cloned()
         .collect();
     if kept.is_empty() && !tags.is_empty() {
-        tags.to_vec()
+        if covering_pin {
+            tags.to_vec()
+        } else {
+            Vec::new()
+        }
     } else {
         kept
     }
 }
 
-fn keep_community_tag(request: &str, tag: &str, labels: &HashMap<String, String>) -> bool {
+fn keep_community_tag(
+    request: &str,
+    tag: &str,
+    labels: &HashMap<String, String>,
+    covering_pin: bool,
+) -> bool {
     let t = tag.trim();
     if t.is_empty() {
         return false;
@@ -82,8 +100,11 @@ fn keep_community_tag(request: &str, tag: &str, labels: &HashMap<String, String>
     if phrase_present(request, t) {
         return true;
     }
-    if extra_is_composition(t) || extra_is_identity(t) || extra_is_appearance(t) {
+    if extra_is_composition(t) || extra_is_appearance(t) {
         return true;
+    }
+    if extra_is_identity(t) {
+        return covering_pin;
     }
     let label = labels
         .get(&t.to_ascii_lowercase())
@@ -93,6 +114,7 @@ fn keep_community_tag(request: &str, tag: &str, labels: &HashMap<String, String>
         "drop" => false,
         "outfit" => !(scene_drops_outfit_tags(request) || looks_like_wardrobe_token(request)),
         "body" => prompt_looks_adult(request) || scene_drops_outfit_tags(request),
+        "identity" => covering_pin,
         _ => true,
     }
 }
@@ -104,6 +126,7 @@ pub async fn filter_ranked_tags(
     router_model: &str,
     request: &str,
     tags: Vec<String>,
+    covering_pin: bool,
 ) -> Vec<String> {
     if !request_needs_slot_pass(request) || tags.is_empty() {
         return tags;
@@ -113,7 +136,7 @@ pub async fn filter_ranked_tags(
     let fut = or.chat(slot_pass_system(), &user, Some(model.as_str()));
     match tokio::time::timeout(Duration::from_secs(8), fut).await {
         Ok(Ok(text)) => parse_slot_labels(&text)
-            .map(|labels| apply_slot_labels(request, &tags, &labels))
+            .map(|labels| apply_slot_labels_for(request, &tags, &labels, covering_pin))
             .unwrap_or(tags),
         _ => tags,
     }
@@ -257,5 +280,39 @@ mod tests {
         assert!(lower.contains("dress"), "{out:?}");
         assert!(!lower.contains("leotard"), "{out:?}");
         assert!(!lower.contains("navel"), "{out:?}");
+    }
+
+    #[test]
+    fn apply_slot_labels_no_character_drops_unmentioned_identity() {
+        let tags = vec![
+            "examplechar".into(),
+            "cyclops".into(),
+            "cowboy shot".into(),
+            "navel".into(),
+        ];
+        let map = labels(&[
+            ("examplechar", "identity"),
+            ("cyclops", "identity"),
+            ("cowboy shot", "camera"),
+            ("navel", "body"),
+        ]);
+        let out = apply_slot_labels_for(
+            "a person standing on a balcony, smiling, full body",
+            &tags,
+            &map,
+            false,
+        );
+        let lower = out.join(", ").to_ascii_lowercase();
+        assert!(lower.contains("cowboy shot"), "{out:?}");
+        assert!(!lower.contains("examplechar"), "{out:?}");
+        assert!(!lower.contains("cyclops"), "{out:?}");
+        assert!(!lower.contains("navel"), "{out:?}");
+        let only_id = apply_slot_labels_for(
+            "a person standing on a balcony, smiling, full body",
+            &["examplechar".into(), "cyclops".into()],
+            &labels(&[("examplechar", "identity"), ("cyclops", "identity")]),
+            false,
+        );
+        assert!(only_id.is_empty(), "{only_id:?}");
     }
 }
