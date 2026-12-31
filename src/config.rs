@@ -151,6 +151,14 @@ pub struct Config {
     #[arg(long, env = "FREYA_INSTRUCTION_TONE", default_value = "warm")]
     pub instruction_tone: String,
 
+    /// Tag-role matrix URL (freya-tags JSON). Empty uses the v0.1.1 GitHub raw default.
+    #[arg(
+        long,
+        env = "FREYA_TAGS_URL",
+        default_value = "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/v0.1.1/dist/freya-tags.json"
+    )]
+    pub tags_url: String,
+
     /// Per-mode system prompt overrides (Settings). Empty / missing → packs/instructions defaults.
     /// Not a CLI flag — loaded from `FREYA_SECRETS_FILE`.
     #[arg(skip)]

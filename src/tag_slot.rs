@@ -112,6 +112,7 @@ fn keep_community_tag(
         .unwrap_or("");
     match label {
         "drop" => false,
+        "count" | "camera" | "setting" => true,
         "outfit" => !(scene_drops_outfit_tags(request) || looks_like_wardrobe_token(request)),
         "body" => prompt_looks_adult(request) || scene_drops_outfit_tags(request),
         "identity" => covering_pin,
@@ -127,17 +128,37 @@ pub async fn filter_ranked_tags(
     request: &str,
     tags: Vec<String>,
     covering_pin: bool,
+    tags_url: &str,
 ) -> Vec<String> {
     if !request_needs_slot_pass(request) || tags.is_empty() {
         return tags;
     }
+    let mut labels = if let Some(matrix) = crate::tag_roles::load_matrix(tags_url).await {
+        crate::tag_roles::labels_for_tags(&matrix, &tags)
+    } else {
+        HashMap::new()
+    };
+    let unknown: Vec<String> = tags
+        .iter()
+        .filter(|t| !labels.contains_key(&t.trim().to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if unknown.is_empty() {
+        return apply_slot_labels_for(request, &tags, &labels, covering_pin);
+    }
     let model = crate::router::resolve_router_model(router_model);
-    let user = slot_pass_user(request, &tags);
+    let user = slot_pass_user(request, &unknown);
     let fut = or.chat(slot_pass_system(), &user, Some(model.as_str()));
     match tokio::time::timeout(Duration::from_secs(8), fut).await {
-        Ok(Ok(text)) => parse_slot_labels(&text)
-            .map(|labels| apply_slot_labels_for(request, &tags, &labels, covering_pin))
-            .unwrap_or(tags),
+        Ok(Ok(text)) => {
+            if let Some(extra) = parse_slot_labels(&text) {
+                labels.extend(extra);
+            }
+            apply_slot_labels_for(request, &tags, &labels, covering_pin)
+        }
+        _ if !labels.is_empty() => {
+            apply_slot_labels_for(request, &tags, &labels, covering_pin)
+        }
         _ => tags,
     }
 }
