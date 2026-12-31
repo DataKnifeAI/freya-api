@@ -166,6 +166,69 @@ pub fn labels_for_tags(matrix: &TagMatrix, tags: &[String]) -> HashMap<String, S
     out
 }
 
+fn size_figure_parts(matrix: &TagMatrix, tag: &str) -> Option<(String, String)> {
+    let raw = tag.trim().to_ascii_lowercase();
+    let sizes = set_of(&matrix.sizes);
+    let roots = set_of(&matrix.body_roots);
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.len() == 2 {
+        let size = norm(words[0]);
+        let root = norm(words[1]);
+        if sizes.contains(&size) && roots.contains(&root) {
+            return Some((size, root));
+        }
+    }
+    let unders = norm(&raw);
+    for sep in ['_', '-'] {
+        if let Some((head, last)) = unders.rsplit_once(sep) {
+            let first = head.split(sep).next().unwrap_or("");
+            if sizes.contains(first) && roots.contains(last) {
+                return Some((first.to_string(), last.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// One size per figure root. A size the request named wins; otherwise keep the
+/// first (already lift-ranked) tag. Not a user setting — two sizes of the same
+/// figure fight in CLIP.
+pub fn collapse_size_variants(request: &str, tags: Vec<String>, matrix: &TagMatrix) -> Vec<String> {
+    let mut named: HashMap<String, String> = HashMap::new();
+    for piece in request.split([',', ';']) {
+        if let Some((size, root)) = size_figure_parts(matrix, piece) {
+            named.entry(root).or_insert(size);
+        }
+    }
+    let mut named_present: HashSet<String> = HashSet::new();
+    for tag in &tags {
+        if let Some((size, root)) = size_figure_parts(matrix, tag) {
+            if named.get(&root).is_some_and(|want| want == &size) {
+                named_present.insert(root);
+            }
+        }
+    }
+    let mut seen_root: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for tag in tags {
+        match size_figure_parts(matrix, &tag) {
+            Some((size, root)) => {
+                if named_present.contains(&root)
+                    && named.get(&root).is_some_and(|want| want != &size)
+                {
+                    continue;
+                }
+                if !seen_root.insert(root) {
+                    continue;
+                }
+                out.push(tag);
+            }
+            None => out.push(tag),
+        }
+    }
+    out
+}
+
 pub fn json_url_for_tag(tag: &str) -> String {
     RAW_TMPL.replace("{tag}", tag.trim().trim_start_matches('/'))
 }
@@ -336,7 +399,7 @@ mod tests {
               "subjects": ["girl", "girls"],
               "keys": ["score"],
               "values": ["9"],
-              "sizes": ["large"],
+              "sizes": ["large", "medium"],
               "body_roots": ["breasts"]
             }"#,
         )
@@ -363,5 +426,34 @@ mod tests {
         assert!(valid_release_tag("v0.1.1"));
         assert!(!valid_release_tag("../etc"));
         assert!(!valid_release_tag("v1/foo"));
+    }
+
+    #[test]
+    fn collapse_keeps_one_size_per_figure() {
+        let m = fixture();
+        let tags = vec![
+            "medium breasts".into(),
+            "large breasts".into(),
+            "navel".into(),
+        ];
+        let first = collapse_size_variants("nude, 1girl", tags.clone(), &m);
+        assert_eq!(
+            first,
+            vec!["medium breasts".to_string(), "navel".to_string()]
+        );
+        let named = collapse_size_variants("nude, large breasts, 1girl", tags, &m);
+        assert_eq!(
+            named,
+            vec!["large breasts".to_string(), "navel".to_string()]
+        );
+        let missing_named = collapse_size_variants(
+            "nude, large breasts",
+            vec!["medium breasts".into(), "navel".into()],
+            &m,
+        );
+        assert_eq!(
+            missing_named,
+            vec!["medium breasts".to_string(), "navel".to_string()]
+        );
     }
 }
