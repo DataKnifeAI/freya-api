@@ -213,7 +213,8 @@ pub fn collapse_size_variants(request: &str, tags: Vec<String>, matrix: &TagMatr
     for tag in tags {
         match size_figure_parts(matrix, &tag) {
             Some((size, root)) => {
-                if named_present.contains(&root) && named.get(&root).is_some_and(|want| want != &size)
+                if named_present.contains(&root)
+                    && named.get(&root).is_some_and(|want| want != &size)
                 {
                     continue;
                 }
