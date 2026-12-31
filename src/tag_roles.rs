@@ -200,15 +200,22 @@ pub fn collapse_size_variants(request: &str, tags: Vec<String>, matrix: &TagMatr
             named.entry(root).or_insert(size);
         }
     }
+    let mut named_present: HashSet<String> = HashSet::new();
+    for tag in &tags {
+        if let Some((size, root)) = size_figure_parts(matrix, tag) {
+            if named.get(&root).is_some_and(|want| want == &size) {
+                named_present.insert(root);
+            }
+        }
+    }
     let mut seen_root: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for tag in tags {
         match size_figure_parts(matrix, &tag) {
             Some((size, root)) => {
-                if let Some(want) = named.get(&root) {
-                    if size != *want {
-                        continue;
-                    }
+                if named_present.contains(&root) && named.get(&root).is_some_and(|want| want != &size)
+                {
+                    continue;
                 }
                 if !seen_root.insert(root) {
                     continue;
@@ -437,6 +444,15 @@ mod tests {
         assert_eq!(
             named,
             vec!["large breasts".to_string(), "navel".to_string()]
+        );
+        let missing_named = collapse_size_variants(
+            "nude, large breasts",
+            vec!["medium breasts".into(), "navel".into()],
+            &m,
+        );
+        assert_eq!(
+            missing_named,
+            vec!["medium breasts".to_string(), "navel".to_string()]
         );
     }
 }
