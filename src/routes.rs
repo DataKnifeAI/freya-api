@@ -7912,7 +7912,7 @@ async fn prepare_generation(
     if let Some(seed) = req.seed {
         working.seed = Some(seed);
     }
-    if crate::draft::should_refresh_seed_for_scene(&req.prompt, req.reuse_meta.unwrap_or(false))
+    if crate::draft::should_refresh_seed_for_follow_up(&req.prompt, req.reuse_meta.unwrap_or(false))
         && req.seed.is_none()
     {
         working.seed = None;
