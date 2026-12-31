@@ -33,7 +33,7 @@ pub struct TagMatrix {
     pub body_roots: Vec<String>,
 }
 
-static CACHE: Mutex<Option<TagMatrix>> = Mutex::new(None);
+static CACHE: Mutex<Option<(String, TagMatrix)>> = Mutex::new(None);
 
 fn norm(tag: &str) -> String {
     tag.trim().to_ascii_lowercase().replace(' ', "_")
@@ -157,24 +157,30 @@ pub fn labels_for_tags(matrix: &TagMatrix, tags: &[String]) -> HashMap<String, S
 }
 
 pub async fn load_matrix(url: &str) -> Option<TagMatrix> {
+    let url = if url.trim().is_empty() {
+        DEFAULT_URL.to_string()
+    } else {
+        url.trim().to_string()
+    };
     if let Ok(g) = CACHE.lock() {
-        if let Some(m) = g.as_ref() {
-            return Some(m.clone());
+        if let Some((cached_url, m)) = g.as_ref() {
+            if cached_url == &url {
+                return Some(m.clone());
+            }
         }
     }
-    let url = if url.trim().is_empty() {
-        DEFAULT_URL
-    } else {
-        url.trim()
-    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
-    let text = client.get(url).send().await.ok()?.text().await.ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
     let matrix: TagMatrix = serde_json::from_str(&text).ok()?;
     if let Ok(mut g) = CACHE.lock() {
-        *g = Some(matrix.clone());
+        *g = Some((url, matrix.clone()));
     }
     Some(matrix)
 }
