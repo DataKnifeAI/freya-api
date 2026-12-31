@@ -9493,9 +9493,14 @@ async fn community_shared_tags_for_pins(
                 allow_adult,
                 &extra,
             );
-            let (client, router_model) = {
+            let (client, router_model, tags_url) = {
                 let or = state.openrouter.read().await;
-                (or.clone(), or.configured_router_model().to_string())
+                let cfg = state.config.read().await;
+                (
+                    or.clone(),
+                    or.configured_router_model().to_string(),
+                    cfg.tags_url.clone(),
+                )
             };
             let covering = pin_hints(pinned)
                 .iter()
@@ -9506,6 +9511,7 @@ async fn community_shared_tags_for_pins(
                 request,
                 tags,
                 covering,
+                &tags_url,
             )
             .await;
             (
