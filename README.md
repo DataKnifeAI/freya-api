@@ -125,7 +125,7 @@ Human SSO/admin sessions live in `FREYA_USERS_DIR` (default: beside `FREYA_SECRE
 
 ## Guidelines
 
-Freya is a tool: you supply keys and hardware, and you are liable for prompts and outputs. Third-party terms (OpenRouter, Civitai, Hugging Face, model licenses) still apply.
+Freya is a tool: you supply keys and hardware, and you are liable for prompts and outputs. Third-party terms (OpenRouter, Civitai, Hugging Face, **and each model file’s license**) still apply. Civitai is used through their **public API** (your key, rate limits) — not HTML scraping. Community generation metadata is read at generate time to rank tags; do not commit other users’ prompts or LoRA `trainedWords` dumps to git. Tag **roles** (outfit / body / camera / setting / identity) for the classifier live in [freya-tags](https://github.com/DataKnifeAI/freya-tags) (`dist/freya-tags.json`). Local adult generate is gated by Show NSFW. Instances are intended for adults.
 
 ## License
 
