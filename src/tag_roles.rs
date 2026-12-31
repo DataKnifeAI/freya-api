@@ -3,11 +3,24 @@
 
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const DEFAULT_URL: &str =
-    "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/v0.1.1/dist/freya-tags.json";
+const RELEASES_LATEST: &str =
+    "https://api.github.com/repos/DataKnifeAI/freya-tags/releases/latest";
+const RAW_TMPL: &str =
+    "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/{tag}/dist/freya-tags.json";
+const DEFAULT_TTL: u64 = 900;
+
+struct CacheInner {
+    json_url: String,
+    matrix: TagMatrix,
+    fetched_at: Instant,
+}
+
+static CACHE: Mutex<Option<CacheInner>> = Mutex::new(None);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Default, Deserialize, Clone)]
 pub struct TagMatrix {
@@ -32,8 +45,6 @@ pub struct TagMatrix {
     #[serde(default)]
     pub body_roots: Vec<String>,
 }
-
-static CACHE: Mutex<Option<(String, TagMatrix)>> = Mutex::new(None);
 
 fn norm(tag: &str) -> String {
     tag.trim().to_ascii_lowercase().replace(' ', "_")
@@ -156,33 +167,115 @@ pub fn labels_for_tags(matrix: &TagMatrix, tags: &[String]) -> HashMap<String, S
     out
 }
 
-pub async fn load_matrix(url: &str) -> Option<TagMatrix> {
-    let url = if url.trim().is_empty() {
-        DEFAULT_URL.to_string()
-    } else {
-        url.trim().to_string()
-    };
-    if let Ok(g) = CACHE.lock() {
-        if let Some((cached_url, m)) = g.as_ref() {
-            if cached_url == &url {
-                return Some(m.clone());
-            }
-        }
-    }
-    let client = reqwest::Client::builder()
+pub fn json_url_for_tag(tag: &str) -> String {
+    RAW_TMPL.replace("{tag}", tag.trim().trim_start_matches('/'))
+}
+
+fn http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .user_agent("freya-api (+https://github.com/DataKnifeAI/freya-api)")
         .build()
+        .ok()
+}
+
+async fn latest_release_json_url(client: &reqwest::Client) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Rel {
+        tag_name: String,
+    }
+    let rel: Rel = client
+        .get(RELEASES_LATEST)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
         .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    if rel.tag_name.trim().is_empty() {
+        return None;
+    }
+    Some(json_url_for_tag(&rel.tag_name))
+}
+
+async fn resolve_json_url(client: &reqwest::Client, configured: &str) -> Option<String> {
+    let configured = configured.trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("latest") {
+        latest_release_json_url(client).await
+    } else {
+        Some(configured.to_string())
+    }
+}
+
+async fn fetch_into_cache(configured: &str) -> Option<TagMatrix> {
+    let client = http_client()?;
+    let json_url = resolve_json_url(&client, configured).await?;
+    let resp = client.get(&json_url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let text = resp.text().await.ok()?;
     let matrix: TagMatrix = serde_json::from_str(&text).ok()?;
     if let Ok(mut g) = CACHE.lock() {
-        *g = Some((url, matrix.clone()));
+        *g = Some(CacheInner {
+            json_url,
+            matrix: matrix.clone(),
+            fetched_at: Instant::now(),
+        });
     }
     Some(matrix)
+}
+
+fn cached_if_fresh(configured: &str, ttl_secs: u64) -> (Option<TagMatrix>, bool) {
+    let ttl = Duration::from_secs(if ttl_secs == 0 { DEFAULT_TTL } else { ttl_secs });
+    let pin = configured.trim();
+    if let Ok(g) = CACHE.lock() {
+        if let Some(inner) = g.as_ref() {
+            let stale = inner.fetched_at.elapsed() >= ttl;
+            let pin_mismatch = !pin.is_empty()
+                && !pin.eq_ignore_ascii_case("latest")
+                && pin != inner.json_url;
+            if pin_mismatch {
+                return (None, true);
+            }
+            return (Some(inner.matrix.clone()), stale);
+        }
+    }
+    (None, true)
+}
+
+/// Background check for a newer GitHub release. The current request keeps the
+/// cached matrix; the next request sees the new file if one landed.
+pub fn schedule_refresh(configured: &str, ttl_secs: u64) {
+    let (_, stale) = cached_if_fresh(configured, ttl_secs);
+    if !stale {
+        return;
+    }
+    if REFRESHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let configured = configured.to_string();
+    tokio::spawn(async move {
+        let _ = fetch_into_cache(&configured).await;
+        REFRESHING.store(false, Ordering::SeqCst);
+    });
+}
+
+pub async fn load_matrix(configured: &str, ttl_secs: u64) -> Option<TagMatrix> {
+    let (hit, stale) = cached_if_fresh(configured, ttl_secs);
+    if let Some(matrix) = hit {
+        if stale {
+            schedule_refresh(configured, ttl_secs);
+        }
+        return Some(matrix);
+    }
+    fetch_into_cache(configured).await
 }
 
 #[cfg(test)]
@@ -220,5 +313,13 @@ mod tests {
         assert_eq!(lookup_role(&m, "score_9").as_deref(), Some("quality"));
         assert_eq!(lookup_role(&m, "large breasts").as_deref(), Some("body"));
         assert!(lookup_role(&m, "mystery").is_none());
+    }
+
+    #[test]
+    fn latest_release_builds_raw_json_url() {
+        assert_eq!(
+            json_url_for_tag("v0.1.1"),
+            "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/v0.1.1/dist/freya-tags.json"
+        );
     }
 }

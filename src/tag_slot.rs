@@ -129,11 +129,15 @@ pub async fn filter_ranked_tags(
     tags: Vec<String>,
     covering_pin: bool,
     tags_url: &str,
+    tags_ttl_secs: u64,
 ) -> Vec<String> {
     if !request_needs_slot_pass(request) || tags.is_empty() {
+        crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
         return tags;
     }
-    let mut labels = if let Some(matrix) = crate::tag_roles::load_matrix(tags_url).await {
+    let mut labels = if let Some(matrix) =
+        crate::tag_roles::load_matrix(tags_url, tags_ttl_secs).await
+    {
         crate::tag_roles::labels_for_tags(&matrix, &tags)
     } else {
         HashMap::new()
@@ -144,12 +148,13 @@ pub async fn filter_ranked_tags(
         .cloned()
         .collect();
     if unknown.is_empty() {
+        crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
         return apply_slot_labels_for(request, &tags, &labels, covering_pin);
     }
     let model = crate::router::resolve_router_model(router_model);
     let user = slot_pass_user(request, &unknown);
     let fut = or.chat(slot_pass_system(), &user, Some(model.as_str()));
-    match tokio::time::timeout(Duration::from_secs(8), fut).await {
+    let out = match tokio::time::timeout(Duration::from_secs(8), fut).await {
         Ok(Ok(text)) => {
             if let Some(extra) = parse_slot_labels(&text) {
                 labels.extend(extra);
@@ -157,7 +162,9 @@ pub async fn filter_ranked_tags(
             apply_slot_labels_for(request, &tags, &labels, covering_pin)
         }
         _ => tags,
-    }
+    };
+    crate::tag_roles::schedule_refresh(tags_url, tags_ttl_secs);
+    out
 }
 
 #[cfg(test)]

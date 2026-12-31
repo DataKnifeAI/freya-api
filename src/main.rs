@@ -70,6 +70,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = AppState::from_config(cfg).await?;
+    {
+        let cfg = state.config.read().await;
+        let url = cfg.tags_url.clone();
+        let ttl = cfg.tags_refresh_secs;
+        drop(cfg);
+        tokio::spawn(async move {
+            let _ = crate::tag_roles::load_matrix(&url, ttl).await;
+        });
+    }
 
     let protected = Router::new()
         .route("/v1/assist", post(routes::assist))
