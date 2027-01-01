@@ -319,6 +319,104 @@ pub fn labels_for_tags(matrix: &TagMatrix, tags: &[String]) -> HashMap<String, S
     out
 }
 
+fn edit_dist(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > 2 {
+        return 3;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn spoken_vocab(matrix: &TagMatrix) -> Vec<String> {
+    let mut v = Vec::new();
+    v.extend(matrix.colors.iter().cloned());
+    v.extend(matrix.sizes.iter().cloned());
+    v.extend(matrix.garment_roots.iter().cloned());
+    v.extend(matrix.body_roots.iter().cloned());
+    v.extend(matrix.appearance_roots.iter().cloned());
+    v.extend(matrix.setting_roots.iter().cloned());
+    v.extend(matrix.subjects.iter().cloned());
+    for names in matrix.by_role.values() {
+        for name in names {
+            v.extend(name.split_whitespace().map(str::to_string));
+        }
+    }
+    for (k, val) in &matrix.aliases {
+        v.extend(k.split_whitespace().map(str::to_string));
+        v.extend(val.split_whitespace().map(str::to_string));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn fix_spoken_token(vocab: &[String], w: &str) -> String {
+    let w = w.trim().to_ascii_lowercase();
+    if w.is_empty() {
+        return w;
+    }
+    if vocab.iter().any(|v| v == &w) {
+        return w;
+    }
+    if w.len() < 4 {
+        return w;
+    }
+    vocab
+        .iter()
+        .filter(|v| v.len().abs_diff(w.len()) <= 1)
+        .filter(|v| edit_dist(v, &w) == 1)
+        .min_by_key(|v| v.len())
+        .cloned()
+        .unwrap_or(w)
+}
+
+/// Map a spoken/typo phrase onto a matrix tag. None if nothing is close.
+pub fn resolve_spoken_tag(matrix: &TagMatrix, raw: &str) -> Option<String> {
+    let raw = raw.trim().to_ascii_lowercase().replace('_', " ");
+    if raw.is_empty() {
+        return None;
+    }
+    if lookup_role(matrix, &raw).is_some() {
+        return Some(raw);
+    }
+    if let Some(alias) = matrix.aliases.iter().find_map(|(k, v)| {
+        if k.eq_ignore_ascii_case(&raw) {
+            Some(v.clone())
+        } else {
+            None
+        }
+    }) {
+        return Some(alias);
+    }
+    let vocab = spoken_vocab(matrix);
+    let fixed: Vec<String> = raw
+        .split_whitespace()
+        .map(|w| fix_spoken_token(&vocab, w))
+        .collect();
+    let phrase = fixed.join(" ");
+    if lookup_role(matrix, &phrase).is_some() {
+        return Some(phrase);
+    }
+    matrix
+        .aliases
+        .iter()
+        .find_map(|(k, v)| k.eq_ignore_ascii_case(&phrase).then(|| v.clone()))
+}
+
 fn size_figure_parts(matrix: &TagMatrix, tag: &str) -> Option<(String, String)> {
     let raw = tag.trim().to_ascii_lowercase();
     let sizes = set_of(&matrix.sizes);
@@ -662,5 +760,21 @@ mod tests {
         let cafe = prompt_from_natural("café beach night kissing standing", &m)
             .expect("unicode letters stay one token");
         assert!(cafe.to_ascii_lowercase().contains("beach"), "{cafe}");
+    }
+
+    #[test]
+    fn spoken_typos_map_onto_matrix_tags() {
+        let m = fixture();
+        assert_eq!(
+            resolve_spoken_tag(&m, "blond hair").as_deref(),
+            Some("blonde hair")
+        );
+        assert_eq!(
+            resolve_spoken_tag(&m, "long sleeve").as_deref(),
+            Some("long sleeves")
+        );
+        assert_eq!(resolve_spoken_tag(&m, "beech").as_deref(), Some("beach"));
+        assert_eq!(resolve_spoken_tag(&m, "smirking").as_deref(), Some("smirk"));
+        assert!(resolve_spoken_tag(&m, "nipples").is_none());
     }
 }
