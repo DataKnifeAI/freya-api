@@ -43,6 +43,55 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+pub async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
+    let (open_router, worker_url) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.openrouter_configured(),
+            cfg.diffusion_worker_url.clone(),
+        )
+    };
+    let worker = state.worker.read().await.clone();
+    let worker_ok = match worker.as_ref() {
+        Some(c) => c.health().await,
+        None => false,
+    };
+    Json(crate::capabilities::capabilities_json(
+        crate::capabilities::HealthFlags {
+            worker: worker_ok,
+            worker_configured: worker_url.is_some(),
+            cloud: open_router,
+        },
+    ))
+}
+
+pub async fn job_pack_get(State(state): State<AppState>) -> Json<Value> {
+    let pack = state.config.read().await.studio.job_pack.clone();
+    Json(json!({ "pack": pack }))
+}
+
+pub async fn job_pack_put(
+    State(state): State<AppState>,
+    Json(body): Json<crate::job_pack::JobPack>,
+) -> ApiResult<Json<Value>> {
+    let pack = crate::job_pack::normalize_pack(body).map_err(ApiError::Msg)?;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.studio.job_pack = Some(pack.clone());
+    }
+    let persisted = state.persist_secrets().await.is_ok();
+    Ok(Json(json!({ "pack": pack, "persisted": persisted })))
+}
+
+pub async fn job_pack_delete(State(state): State<AppState>) -> Json<Value> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.studio.job_pack = None;
+    }
+    let persisted = state.persist_secrets().await.is_ok();
+    Json(json!({ "pack": Value::Null, "persisted": persisted }))
+}
+
 /// Proxy worker GPU/runtime stats; enrich VRAM from host `nvidia-smi` when worker returns null.
 pub async fn worker_stats(State(state): State<AppState>) -> impl IntoResponse {
     let (url, container, unit) = {
@@ -786,6 +835,15 @@ pub async fn worker_stop(State(state): State<AppState>) -> ApiResult<Json<Value>
         .await
         .map_err(ApiError::Msg)?;
     Ok(Json(json!({ "ok": true, "runtime": runtime.to_json() })))
+}
+
+pub async fn worker_unload(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let client = {
+        let worker = state.worker.read().await;
+        worker.as_ref().ok_or(ApiError::NoWorker)?.clone()
+    };
+    let v = client.unload().await.map_err(ApiError::from)?;
+    Ok(Json(v))
 }
 
 #[derive(Debug, Deserialize)]
@@ -7273,6 +7331,9 @@ pub struct GenerateRequest {
     /// Write request sampling fields into the shared generation store.
     #[serde(default)]
     pub persist_meta: Option<bool>,
+    /// Still kind preset: concept, bust, sprite, tile, icon, albedo.
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub vae: Option<String>,
     #[serde(default)]
@@ -7712,6 +7773,12 @@ fn image_generate_request(
         adetailer: from_args.adetailer.clone().or(from_text.adetailer.clone()),
         reuse_meta: Some(reuse),
         persist_meta: Some(persist),
+        kind: args
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -8136,6 +8203,27 @@ fn fam_label_fallback(fam: &crate::genmeta::FamilyDefault) -> String {
 }
 
 async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<serde_json::Value> {
+    if let Some(raw) = req.kind.clone() {
+        let t = raw.trim();
+        if t.is_empty() {
+            req.kind = None;
+        } else {
+            req.kind = Some(crate::job_pack::parse_still_kind(t).map_err(ApiError::Msg)?);
+        }
+    }
+    let pack = state.config.read().await.studio.job_pack.clone();
+    if crate::job_pack::applies_still_pack(req.kind.as_deref(), req.modality.as_deref())
+        && req
+            .size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        if let Some(sz) = crate::job_pack::resolve_size(None, req.kind.as_deref(), pack.as_ref()) {
+            req.size = Some(sz);
+        }
+    }
     let client_size = req.size.clone();
     req.loras = session_lora_pins(std::mem::take(&mut req.loras));
     let styles = styles::load_styles(&state.packs_dir)
@@ -10565,6 +10653,7 @@ fn blank_generate_request() -> GenerateRequest {
         quantity: None,
         reuse_meta: None,
         persist_meta: None,
+        kind: None,
         vae: None,
         adetailer: None,
     }
