@@ -2661,10 +2661,7 @@ async fn execute_chat_action(
                     &assumptions,
                 );
                 for tag in crate::draft::prompt_cancel_tokens(&settings_prompt) {
-                    if !cancelled
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&tag))
-                    {
+                    if !cancelled.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
                         cancelled.push(tag);
                     }
                 }
