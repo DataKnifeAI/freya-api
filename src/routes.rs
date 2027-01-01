@@ -2601,8 +2601,7 @@ async fn execute_chat_action(
                         or.configured_router_model().to_string(),
                     )
                 };
-                if let Some(matrix) =
-                    crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await
+                if let Some(matrix) = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await
                 {
                     let exact = crate::tag_roles::prompt_from_natural(&settings_prompt, &matrix);
                     if let Some(obj) = args.as_object_mut() {
