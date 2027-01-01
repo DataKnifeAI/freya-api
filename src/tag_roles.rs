@@ -198,33 +198,32 @@ fn exact_by_role(matrix: &TagMatrix, phrase: &str) -> bool {
     matrix.by_role.values().flatten().any(|t| norm(t) == n)
 }
 
+fn tokenize_nl(s: &str) -> Vec<String> {
+    s.trim()
+        .to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_matches('\'').to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn is_nl_negation(w: &str) -> bool {
+    matches!(w, "no" | "not" | "without" | "dont" | "don't")
+}
+
+fn is_nl_article(w: &str) -> bool {
+    matches!(w, "a" | "an" | "the")
+}
+
 /// Pull matrix tags out of a natural-language line. None if nothing matched
 /// (caller keeps the original prose).
 pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> {
-    let mut words: Vec<String> = request
-        .trim()
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut words: Vec<String> = tokenize_nl(request);
     let mut alias_pairs: Vec<(Vec<String>, Vec<String>)> = matrix
         .aliases
         .iter()
-        .map(|(k, v)| {
-            (
-                k.to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|w| !w.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-                v.to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|w| !w.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            )
-        })
+        .map(|(k, v)| (tokenize_nl(k), tokenize_nl(v)))
         .collect();
     alias_pairs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
     let mut i = 0;
@@ -252,6 +251,16 @@ pub fn prompt_from_natural(request: &str, matrix: &TagMatrix) -> Option<String> 
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < words.len() {
+        if is_nl_negation(&words[i]) {
+            i += 1;
+            while i < words.len() && is_nl_article(&words[i]) {
+                i += 1;
+            }
+            if i < words.len() {
+                i += 1;
+            }
+            continue;
+        }
         let mut hit: Option<(usize, String)> = None;
         let max = 4.min(words.len() - i);
         for n in (1..=max).rev() {
@@ -642,5 +651,16 @@ mod tests {
             prompt_from_natural("just standing around maybe", &m).is_none(),
             "one incidental camera word must not replace the line"
         );
+        let negated = prompt_from_natural(
+            "standing on a beach at night without a hat, kissing, looking at the viewer",
+            &m,
+        )
+        .expect("kept the asked tags");
+        let n = negated.to_ascii_lowercase();
+        assert!(!n.contains("hat"), "{negated}");
+        assert!(n.contains("beach") && n.contains("kissing"), "{negated}");
+        let cafe = prompt_from_natural("café beach night kissing standing", &m)
+            .expect("unicode letters stay one token");
+        assert!(cafe.to_ascii_lowercase().contains("beach"), "{cafe}");
     }
 }
