@@ -169,7 +169,7 @@ fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<S
         return true;
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(unders, sep) {
+        if let Some((first, last)) = split2(&unders, sep) {
             if lefts.contains(first) && rights.contains(last) {
                 return true;
             }
@@ -286,7 +286,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("body".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(unders, sep) {
+        if let Some((first, last)) = split2(&unders, sep) {
             if sizes.contains(first) && body_roots.contains(last) {
                 return Some("body".into());
             }
@@ -298,7 +298,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("identity".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(unders, sep) {
+        if let Some((first, last)) = split2(&unders, sep) {
             if colors.contains(&norm(first)) && appear.contains(&norm(last)) {
                 return Some("identity".into());
             }
@@ -309,7 +309,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("setting".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(unders, sep) {
+        if let Some((first, last)) = split2(&unders, sep) {
             if colors.contains(&norm(first)) && settings.contains(&norm(last)) {
                 return Some("setting".into());
             }
