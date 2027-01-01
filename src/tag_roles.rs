@@ -380,7 +380,8 @@ fn fix_spoken_token(vocab: &[String], w: &str) -> String {
         .filter(|v| v.len().abs_diff(w.len()) <= 2)
         .filter(|v| {
             let d = edit_dist(v, &w);
-            d == 1 || (d == 2 && w.len() >= 4 && v.starts_with(&w.chars().take(2).collect::<String>()))
+            d == 1
+                || (d == 2 && w.len() >= 4 && v.starts_with(&w.chars().take(2).collect::<String>()))
         })
         .min_by_key(|v| (edit_dist(v, &w), v.len()))
         .cloned()
