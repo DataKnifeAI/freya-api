@@ -5435,17 +5435,11 @@ async fn chat_run(
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
     if flow == crate::draft::Flow::Interview {
-        let hints = pin_hints(&req.loras);
-        if crate::draft::pinned_character_pose_turn(
-            &crate::draft::strip_agent_wrappers(&req.message),
-            &hints,
-        ) {
-            flow = if draft.has_prior_generate() {
-                crate::draft::Flow::Iterate
-            } else {
-                crate::draft::Flow::Generate
-            };
-        }
+        flow = if draft.has_prior_generate() {
+            crate::draft::Flow::Iterate
+        } else {
+            crate::draft::Flow::Generate
+        };
     }
     let mut converse_draft_patch: Option<Value> = None;
     let mut converse_questions: Option<Value> = None;
@@ -5475,8 +5469,7 @@ async fn chat_run(
 
     // Help-me / open requests stay in interview even when the wording also
     // matches a still or motion ask ("help me make a picture").
-    let keep_interview =
-        flow == crate::draft::Flow::Interview && !crate::draft::wants_generate_anyway(&req.message);
+    let keep_interview = false;
     let heuristic_generate = heuristic_generate && !keep_interview;
 
     if heuristic_generate {
@@ -7176,21 +7169,7 @@ async fn chat_run(
     // Interview answer chips for Workspace. Confirm / hold / pin-conflict first.
     // classified_fail_questions overlays recover (and keeps conflict) so Generate
     // cannot retry the same file after a classified 500.
-    let mut questions = if let Some(question) = conflict_question.clone() {
-        vec![question]
-    } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
-        Vec::new()
-    } else {
-        crate::draft::resolve_interview_questions(
-            converse_questions.as_ref(),
-            &draft,
-            flow,
-            has_generate_action || !artifacts.is_empty(),
-        )
-    };
-    if let Some(qs) = fail_questions {
-        questions = qs;
-    }
+    let questions = fail_questions.unwrap_or_default();
 
     Ok(json!({
         "reply": reply,
