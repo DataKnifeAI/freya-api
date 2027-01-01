@@ -63,22 +63,30 @@ fn edit_close(a: &str, b: &str) -> bool {
     if a.len() < 4 || b.len() < 4 {
         return false;
     }
-    if a.len().abs_diff(b.len()) > 2 {
+    if a.len().abs_diff(b.len()) > 1 {
         return false;
     }
     let (x, y) = (a.as_bytes(), b.as_bytes());
-    let mismatches = {
-        // cheap: if lens equal, count diffs
-        if x.len() == y.len() {
-            x.iter().zip(y).filter(|(p, q)| p != q).count()
-        } else {
-            2 // treat as 2-edit candidate; prefix check below
-        }
-    };
-    if mismatches == 1 {
-        return true;
+    if x.len() == y.len() {
+        return x.iter().zip(y).filter(|(p, q)| p != q).count() == 1;
     }
-    a.len() >= 4 && b.len() >= 4 && a.chars().take(2).eq(b.chars().take(2))
+    let (shorter, longer) = if x.len() < y.len() { (x, y) } else { (y, x) };
+    let mut i = 0;
+    let mut j = 0;
+    let mut skipped = false;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if skipped {
+            return false;
+        }
+        skipped = true;
+        j += 1;
+    }
+    true
 }
 
 pub fn merge_nl_map(
@@ -168,7 +176,7 @@ mod tests {
     fn merge_corrects_typos_and_drops_invented_anatomy() {
         let m = fixture();
         let request =
-            "Draw her standing on a beech at nite in long sleeve, kissing, with blond hair";
+            "Draw her standing on a beech at night in long sleeve, kissing, with blond hair";
         let exact = "standing, kissing";
         let llm = [
             "beech".into(),
@@ -185,5 +193,14 @@ mod tests {
         assert!(lower.contains("blonde hair"), "{got}");
         assert!(lower.contains("kissing"), "{got}");
         assert!(!lower.contains("nipples"), "{got}");
+    }
+
+    #[test]
+    fn edit_close_is_one_edit_not_shared_prefix() {
+        assert!(edit_close("blond", "blonde"));
+        assert!(edit_close("beech", "beach"));
+        assert!(!edit_close("night", "nice"));
+        assert!(!edit_close("beach", "bean"));
+        assert!(!edit_close("nite", "night"));
     }
 }

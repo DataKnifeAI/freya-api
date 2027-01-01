@@ -325,7 +325,7 @@ fn edit_dist(a: &str, b: &str) -> usize {
     }
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > 2 {
+    if a.len().abs_diff(b.len()) > 1 {
         return 3;
     }
     let mut prev: Vec<usize> = (0..=b.len()).collect();

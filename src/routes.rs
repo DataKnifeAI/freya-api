@@ -2558,13 +2558,21 @@ async fn execute_chat_action(
         }
         "generate_image" => {
             let mut clean_args = action.args.clone();
-            let mut args = clean_args.clone();
             let settings_prompt = clean_args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let mut args = if clean_args.is_object() {
+                clean_args.clone()
+            } else {
+                let mut o = serde_json::Map::new();
+                if !settings_prompt.is_empty() {
+                    o.insert("prompt".into(), json!(settings_prompt.clone()));
+                }
+                Value::Object(o)
+            };
             let pref = args
                 .get("promptFormat")
                 .and_then(|v| v.as_str())
@@ -2583,7 +2591,7 @@ async fn execute_chat_action(
                 pref
             };
             let resolved = crate::router::resolve_prompt_format(&pref, &settings_prompt);
-            if resolved == "nl" {
+            if resolved == "nl" && !settings_prompt.is_empty() {
                 let (tags_url, tags_ttl, router_model) = {
                     let cfg = state.config.read().await;
                     let or = state.openrouter.read().await;
