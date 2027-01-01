@@ -1024,6 +1024,12 @@ pub struct ChatRequest {
     /// Composer Auto / Tags / NL. Empty uses Settings alignment.
     #[serde(default)]
     pub prompt_format: Option<String>,
+    /// Auto/YOLO: generate even when the estimator is too low / too high.
+    #[serde(default)]
+    pub force_generate: bool,
+    /// Client estimator band: `low` | `balanced` | `high`.
+    #[serde(default)]
+    pub estimate_level: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -5463,12 +5469,23 @@ async fn chat_run(
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
     let plan_mode = mode == "plan";
+    let yolo_mode = mode == "yolo";
+    let estimate_ok = plan_mode
+        || yolo_mode
+        || req.force_generate
+        || crate::draft::wants_generate_anyway(&req.message)
+        || req
+            .estimate_level
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("balanced"));
     if flow == crate::draft::Flow::Interview && !plan_mode {
-        flow = if draft.has_prior_generate() {
-            crate::draft::Flow::Iterate
-        } else {
-            crate::draft::Flow::Generate
-        };
+        if estimate_ok {
+            flow = if draft.has_prior_generate() {
+                crate::draft::Flow::Iterate
+            } else {
+                crate::draft::Flow::Generate
+            };
+        }
     } else if flow == crate::draft::Flow::Interview {
         let hints = pin_hints(&req.loras);
         if crate::draft::pinned_character_pose_turn(
@@ -5514,7 +5531,7 @@ async fn chat_run(
     let keep_interview = plan_mode
         && flow == crate::draft::Flow::Interview
         && !crate::draft::wants_generate_anyway(&req.message);
-    let heuristic_generate = heuristic_generate && !keep_interview;
+    let heuristic_generate = heuristic_generate && !keep_interview && (plan_mode || estimate_ok);
 
     if heuristic_generate {
         flow = if draft.has_prior_generate() && crate::draft::looks_like_delta(&req.message) {
