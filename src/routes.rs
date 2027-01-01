@@ -855,21 +855,23 @@ pub struct TagsMapRequest {
 pub async fn tags_map(
     State(state): State<AppState>,
     Json(req): Json<TagsMapRequest>,
-) -> Json<Value> {
+) -> ApiResult<Json<Value>> {
     let text = req.text.trim().to_string();
     if text.is_empty() {
-        return Json(json!({ "prompt": "" }));
+        return Ok(Json(json!({ "prompt": "", "mapped": false })));
     }
     let (tags_url, tags_ttl) = {
         let cfg = state.config.read().await;
         (cfg.tags_url.clone(), cfg.tags_refresh_secs)
     };
     let matrix = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await;
-    let prompt = matrix
+    let mapped = matrix
         .as_ref()
-        .and_then(|m| crate::tag_roles::prompt_from_natural(&text, m))
-        .unwrap_or(text);
-    Json(json!({ "prompt": prompt }))
+        .and_then(|m| crate::tag_roles::prompt_from_natural(&text, m));
+    Ok(Json(json!({
+        "prompt": mapped.clone().unwrap_or(text),
+        "mapped": mapped.is_some(),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -7143,17 +7145,6 @@ async fn chat_run(
         draft.status = "ready".into();
     }
 
-    let _has_generate_action = action_results.iter().any(|ar| {
-        matches!(
-            ar.get("type").and_then(|t| t.as_str()),
-            Some("generate_image" | "generate_video" | "run_session")
-        )
-    }) || planned.iter().any(|a| {
-        matches!(
-            a.action_type.as_str(),
-            "generate_image" | "generate_video" | "run_session"
-        )
-    });
     let generate_fail = action_results.iter().find_map(|ar| {
         if ar.get("status").and_then(|s| s.as_str()) != Some("error") {
             return None;
