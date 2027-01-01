@@ -544,11 +544,8 @@ pub fn looks_like_tag_prompt(lower: &str) -> bool {
     }
     if parts.len() >= 3 {
         let no_essay = parts.iter().all(|p| p.split_whitespace().count() < 8);
-        let short = parts
-            .iter()
-            .filter(|p| p.split_whitespace().count() <= 3)
-            .count();
-        if no_essay && short * 2 >= parts.len() {
+        let all_short = parts.iter().all(|p| p.split_whitespace().count() <= 3);
+        if no_essay && all_short {
             return true;
         }
     }
@@ -2168,5 +2165,8 @@ mod tests {
             "draw her standing on a beach at night in long sleeves, kissing, with blonde hair"
         ));
         assert!(!looks_like_tag_prompt("hello, how are you"));
+        assert!(!looks_like_tag_prompt(
+            "forest clearing, cute front-view game sprite, bright colors"
+        ));
     }
 }
