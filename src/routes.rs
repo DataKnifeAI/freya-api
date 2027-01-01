@@ -5442,7 +5442,7 @@ async fn chat_run(
         };
     }
     let mut converse_draft_patch: Option<Value> = None;
-    let mut converse_questions: Option<Value> = None;
+
     let mut draft_applied = false;
 
     // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
@@ -5752,7 +5752,7 @@ async fn chat_run(
             }
         }
         converse_draft_patch = parsed.draft_patch;
-        converse_questions = parsed.questions;
+        let _ = parsed.questions;
         (parsed.reply, parsed.actions)
     };
 
@@ -7117,7 +7117,7 @@ async fn chat_run(
         draft.status = "ready".into();
     }
 
-    let has_generate_action = action_results.iter().any(|ar| {
+    let _has_generate_action = action_results.iter().any(|ar| {
         matches!(
             ar.get("type").and_then(|t| t.as_str()),
             Some("generate_image" | "generate_video" | "run_session")
