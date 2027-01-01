@@ -400,11 +400,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         ),
         ("setting", set_of(&matrix.sky_mods), set_strs(&["sky"])),
         ("act", set_of(&matrix.sex_mods), set_strs(&["sex"])),
-        (
-            "act",
-            set_strs(&["completely"]),
-            set_strs(&["nude"]),
-        ),
+        ("act", set_strs(&["completely"]), set_strs(&["nude"])),
         (
             "body",
             set_of(&matrix.region_mods),
@@ -624,9 +620,6 @@ pub fn resolve_spoken_tag(matrix: &TagMatrix, raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    if lookup_role(matrix, &raw).is_some() {
-        return Some(raw);
-    }
     if let Some(alias) = matrix.aliases.iter().find_map(|(k, v)| {
         if k.eq_ignore_ascii_case(&raw) {
             Some(v.clone())
@@ -635,6 +628,9 @@ pub fn resolve_spoken_tag(matrix: &TagMatrix, raw: &str) -> Option<String> {
         }
     }) {
         return Some(alias);
+    }
+    if lookup_role(matrix, &raw).is_some() {
+        return Some(raw);
     }
     let vocab = spoken_vocab(matrix);
     let fixed: Vec<String> = raw
