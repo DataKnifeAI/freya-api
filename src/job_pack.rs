@@ -126,11 +126,7 @@ pub fn applies_still_pack(kind: Option<&str>, modality: Option<&str>) -> bool {
         return true;
     }
     !matches!(
-        modality
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
+        modality.unwrap_or("").trim().to_ascii_lowercase().as_str(),
         "gif" | "video" | "i2v"
     )
 }
