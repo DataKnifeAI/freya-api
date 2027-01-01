@@ -153,14 +153,12 @@ fn pair(unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool
     false
 }
 
-fn split2(unders: &str, sep: char) -> Option<(&str, &str)> {
-    let mut parts = unders.split(sep);
-    let first = parts.next()?;
-    let last = parts.next()?;
-    if parts.next().is_some() || first.is_empty() || last.is_empty() {
+fn last_pair(unders: &str, sep: char) -> Option<(&str, &str)> {
+    let (head, last) = unders.rsplit_once(sep)?;
+    if head.is_empty() || last.is_empty() {
         return None;
     }
-    Some((first, last))
+    Some((head, last))
 }
 
 fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool {
@@ -169,8 +167,8 @@ fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<S
         return true;
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(unders, sep) {
-            if lefts.contains(first) && rights.contains(last) {
+        if let Some((head, last)) = last_pair(unders, sep) {
+            if lefts.contains(head) && rights.contains(last) {
                 return true;
             }
         }
@@ -286,8 +284,8 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("body".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(&unders, sep) {
-            if sizes.contains(first) && body_roots.contains(last) {
+        if let Some((head, last)) = last_pair(&unders, sep) {
+            if sizes.contains(head) && body_roots.contains(last) {
                 return Some("body".into());
             }
         }
@@ -298,8 +296,8 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("identity".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(&unders, sep) {
-            if colors.contains(&norm(first)) && appear.contains(&norm(last)) {
+        if let Some((head, last)) = last_pair(&unders, sep) {
+            if colors.contains(&norm(head)) && appear.contains(&norm(last)) {
                 return Some("identity".into());
             }
         }
@@ -309,8 +307,8 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("setting".into());
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(&unders, sep) {
-            if colors.contains(&norm(first)) && settings.contains(&norm(last)) {
+        if let Some((head, last)) = last_pair(&unders, sep) {
+            if colors.contains(&norm(head)) && settings.contains(&norm(last)) {
                 return Some("setting".into());
             }
         }
@@ -878,7 +876,7 @@ mod tests {
                 "setting": ["beach", "night"],
                 "act": ["kissing"]
               },
-              "colors": ["red", "blonde"],
+              "colors": ["red", "blonde", "dark_red"],
               "garment_roots": ["shirt"],
               "counts": ["1", "2", "3", "multiple"],
               "subjects": ["girl", "girls"],
@@ -936,6 +934,10 @@ mod tests {
         assert_eq!(lookup_role(&m, "long hair").as_deref(), Some("identity"));
         assert!(lookup_role(&m, "long wavy hair").is_none());
         assert!(lookup_role(&m, "cowboy_side_shot").is_none());
+        assert_eq!(
+            lookup_role(&m, "dark_red_background").as_deref(),
+            Some("setting")
+        );
         assert!(lookup_role(&m, "mystery").is_none());
     }
 
