@@ -2199,5 +2199,19 @@ mod tests {
             resolve_prompt_format("auto", "draw her standing on a beach at night, kissing"),
             "nl"
         );
+        assert_eq!(
+            resolve_prompt_format(
+                "auto",
+                "leela, 1girl, cyclops, lipstick, draw her standing on a beach at night, kissing"
+            ),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format(
+                "nl",
+                "leela, 1girl, cyclops, lipstick, draw her standing on a beach at night, kissing"
+            ),
+            "nl"
+        );
     }
 }
