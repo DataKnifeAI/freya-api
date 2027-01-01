@@ -2601,27 +2601,27 @@ async fn execute_chat_action(
                         or.configured_router_model().to_string(),
                     )
                 };
-                if let Some(matrix) = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await
-                {
-                    let exact = crate::tag_roles::prompt_from_natural(&settings_prompt, &matrix);
-                    if let Some(obj) = args.as_object_mut() {
-                        if let Some(ref tagged) = exact {
-                            obj.insert("prompt".into(), json!(tagged));
-                        }
+                let matrix = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await;
+                let exact = matrix
+                    .as_ref()
+                    .and_then(|m| crate::tag_roles::prompt_from_natural(&settings_prompt, m));
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(ref tagged) = exact {
+                        obj.insert("prompt".into(), json!(tagged));
                     }
-                    let client = state.openrouter.read().await.clone();
-                    if let Some(tagged) = crate::nl_map::map_natural(
-                        &client,
-                        &router_model,
-                        &settings_prompt,
-                        exact.as_deref(),
-                        Some(&matrix),
-                    )
-                    .await
-                    {
-                        if let Some(obj) = args.as_object_mut() {
-                            obj.insert("prompt".into(), json!(tagged));
-                        }
+                }
+                let client = state.openrouter.read().await.clone();
+                if let Some(tagged) = crate::nl_map::map_natural(
+                    &client,
+                    &router_model,
+                    &settings_prompt,
+                    exact.as_deref(),
+                    matrix.as_ref(),
+                )
+                .await
+                {
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.insert("prompt".into(), json!(tagged));
                     }
                 }
             }
