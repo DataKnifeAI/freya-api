@@ -153,17 +153,23 @@ fn pair(unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool
     false
 }
 
+fn split2(unders: &str, sep: char) -> Option<(&str, &str)> {
+    let mut parts = unders.split(sep);
+    let first = parts.next()?;
+    let last = parts.next()?;
+    if parts.next().is_some() || first.is_empty() || last.is_empty() {
+        return None;
+    }
+    Some((first, last))
+}
+
 fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool {
     let words: Vec<&str> = raw.split_whitespace().collect();
     if words.len() == 2 && lefts.contains(&norm(words[0])) && rights.contains(&norm(words[1])) {
         return true;
     }
     for sep in ['_', '-'] {
-        if let Some((head, last)) = unders.rsplit_once(sep) {
-            if head.is_empty() || last.is_empty() {
-                continue;
-            }
-            let first = head.split(sep).next().unwrap_or("");
+        if let Some((first, last)) = split2(unders, sep) {
             if lefts.contains(first) && rights.contains(last) {
                 return true;
             }
@@ -280,11 +286,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("body".into());
     }
     for sep in ['_', '-'] {
-        if let Some((head, last)) = unders.rsplit_once(sep) {
-            if head.is_empty() || last.is_empty() {
-                continue;
-            }
-            let first = head.split(sep).next().unwrap_or("");
+        if let Some((first, last)) = split2(unders, sep) {
             if sizes.contains(first) && body_roots.contains(last) {
                 return Some("body".into());
             }
@@ -296,11 +298,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("identity".into());
     }
     for sep in ['_', '-'] {
-        if let Some((head, last)) = unders.rsplit_once(sep) {
-            if head.is_empty() || last.is_empty() {
-                continue;
-            }
-            let first = head.split(sep).next().unwrap_or("");
+        if let Some((first, last)) = split2(unders, sep) {
             if colors.contains(&norm(first)) && appear.contains(&norm(last)) {
                 return Some("identity".into());
             }
@@ -311,11 +309,7 @@ fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Optio
         return Some("setting".into());
     }
     for sep in ['_', '-'] {
-        if let Some((head, last)) = unders.rsplit_once(sep) {
-            if head.is_empty() || last.is_empty() {
-                continue;
-            }
-            let first = head.split(sep).next().unwrap_or("");
+        if let Some((first, last)) = split2(unders, sep) {
             if colors.contains(&norm(first)) && settings.contains(&norm(last)) {
                 return Some("setting".into());
             }
@@ -940,6 +934,8 @@ mod tests {
         assert_eq!(lookup_role(&m, "arm up").as_deref(), Some("camera"));
         assert_eq!(lookup_role(&m, "multiple girls").as_deref(), Some("count"));
         assert_eq!(lookup_role(&m, "long hair").as_deref(), Some("identity"));
+        assert!(lookup_role(&m, "long wavy hair").is_none());
+        assert!(lookup_role(&m, "cowboy_side_shot").is_none());
         assert!(lookup_role(&m, "mystery").is_none());
     }
 
