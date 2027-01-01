@@ -2573,6 +2573,10 @@ async fn execute_chat_action(
                 }
                 Value::Object(o)
             };
+            let tag_override = args
+                .get("tagOverride")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let pref = args
                 .get("promptFormat")
                 .and_then(|v| v.as_str())
@@ -2591,7 +2595,7 @@ async fn execute_chat_action(
                 pref
             };
             let resolved = crate::router::resolve_prompt_format(&pref, &settings_prompt);
-            if resolved == "nl" && !settings_prompt.is_empty() {
+            if !tag_override && resolved == "nl" && !settings_prompt.is_empty() {
                 let (tags_url, tags_ttl, router_model) = {
                     let cfg = state.config.read().await;
                     let or = state.openrouter.read().await;
@@ -2631,8 +2635,11 @@ async fn execute_chat_action(
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
             {
-                let (tags, negatives) =
-                    community_shared_tags_for_pins(state, pinned, &settings_prompt).await;
+                let (tags, negatives) = if tag_override {
+                    (Vec::new(), Vec::new())
+                } else {
+                    community_shared_tags_for_pins(state, pinned, &settings_prompt).await
+                };
                 let base = prompt.clone();
                 let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
@@ -2654,15 +2661,33 @@ async fn execute_chat_action(
                             crate::tag_roles::AdultAssumptions::default().or_default()
                         })
                 };
-                let (merged, mut cancelled) = crate::draft::apply_adult_assumptions(
-                    &merged,
-                    &settings_prompt,
-                    &existing_neg,
-                    &assumptions,
-                );
+                let (merged, mut cancelled) = if tag_override {
+                    (
+                        merged,
+                        crate::draft::prompt_cancel_tokens(&settings_prompt),
+                    )
+                } else {
+                    crate::draft::apply_adult_assumptions(
+                        &merged,
+                        &settings_prompt,
+                        &existing_neg,
+                        &assumptions,
+                    )
+                };
                 for tag in crate::draft::prompt_cancel_tokens(&settings_prompt) {
                     if !cancelled.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
                         cancelled.push(tag);
+                    }
+                }
+                for part in existing_neg.split([',', ';']) {
+                    let t = part.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if crate::draft::phrase_present(&merged, t)
+                        && !cancelled.iter().any(|c| c.eq_ignore_ascii_case(t))
+                    {
+                        cancelled.push(t.to_string());
                     }
                 }
                 let merged = crate::draft::drop_cancelled_tags(&merged, &cancelled);
