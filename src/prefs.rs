@@ -164,6 +164,9 @@ pub struct AlignmentPrefs {
     /// System-instruction tone: `warm` (default) | `direct` | `steerable`
     #[serde(default = "default_instruction_tone")]
     pub instruction_tone: String,
+    /// Local stills: `auto` (detect, then lock) | `tags` | `nl`
+    #[serde(default = "default_local_prompt_format")]
+    pub local_prompt_format: String,
 }
 
 /// Configurable Auto fallbacks when the Freya router does not pin a concrete model.
@@ -247,12 +250,17 @@ fn default_instruction_tone() -> String {
     "warm".into()
 }
 
+fn default_local_prompt_format() -> String {
+    "auto".into()
+}
+
 impl Default for AlignmentPrefs {
     fn default() -> Self {
         Self {
             model_alignment: default_model_alignment(),
             allow_nsfw_local: false,
             instruction_tone: default_instruction_tone(),
+            local_prompt_format: default_local_prompt_format(),
         }
     }
 }
@@ -270,6 +278,12 @@ impl AlignmentPrefs {
             "direct" => "direct".into(),
             "steerable" | "uncensored" => "steerable".into(),
             _ => "warm".into(),
+        };
+        let f = self.local_prompt_format.trim().to_ascii_lowercase();
+        self.local_prompt_format = match f.as_str() {
+            "tags" | "tag" | "sd" => "tags".into(),
+            "nl" | "natural" | "english" | "prose" => "nl".into(),
+            _ => "auto".into(),
         };
         self
     }

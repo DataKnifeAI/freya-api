@@ -151,6 +151,10 @@ pub struct Config {
     #[arg(long, env = "FREYA_INSTRUCTION_TONE", default_value = "warm")]
     pub instruction_tone: String,
 
+    /// Local stills: auto (detect) | tags | nl
+    #[arg(long, env = "FREYA_LOCAL_PROMPT_FORMAT", default_value = "auto")]
+    pub local_prompt_format: String,
+
     /// Tag-role matrix URL. Empty = latest GitHub release of DataKnifeAI/freya-tags.
     #[arg(long, env = "FREYA_TAGS_URL", default_value = "")]
     pub tags_url: String,
@@ -208,6 +212,7 @@ impl Config {
             model_alignment: self.model_alignment.clone(),
             allow_nsfw_local: self.allow_nsfw_local,
             instruction_tone: self.instruction_tone.clone(),
+            local_prompt_format: self.local_prompt_format.clone(),
         }
         .normalize()
     }
@@ -232,6 +237,7 @@ impl Config {
         self.model_alignment = a.model_alignment;
         self.allow_nsfw_local = a.allow_nsfw_local;
         self.instruction_tone = a.instruction_tone;
+        self.local_prompt_format = a.local_prompt_format;
     }
 
     pub fn auto_fallbacks_prefs(&self) -> AutoFallbacksPrefs {

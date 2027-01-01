@@ -519,6 +519,8 @@ fn trim_punct(lower: &str) -> &str {
 }
 
 /// Comma-tag soup or an explicit `<lora:>` prompt. A character name is not this.
+/// Short lists (`1girl, solo, beach`) count. A sentence that happens to use
+/// commas (`Draw her standing on a beach, kissing, with blonde hair`) does not.
 pub fn looks_like_tag_prompt(lower: &str) -> bool {
     if lower.contains("<lora:") || lower.contains("<lyco:") || lower.contains("(lora:") {
         return true;
@@ -526,12 +528,69 @@ pub fn looks_like_tag_prompt(lower: &str) -> bool {
     if lower.contains('?') {
         return false;
     }
+    if starts_like_english_scene(lower) {
+        return false;
+    }
+    let parts: Vec<&str> = lower
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts
+        .first()
+        .is_some_and(|p| p.split_whitespace().count() >= 6)
+    {
+        return false;
+    }
+    if parts.len() >= 3 {
+        let no_essay = parts.iter().all(|p| p.split_whitespace().count() < 8);
+        let all_short = parts.iter().all(|p| p.split_whitespace().count() <= 3);
+        if no_essay && all_short {
+            return true;
+        }
+    }
     let commas = lower.matches(',').count();
     if commas < 4 {
         return false;
     }
     let words = lower.split_whitespace().count();
     words >= 6 && commas * 2 >= words
+}
+
+fn starts_like_english_scene(lower: &str) -> bool {
+    const HEADS: &[&str] = &[
+        "draw ",
+        "make a ",
+        "make an ",
+        "make her ",
+        "make him ",
+        "generate ",
+        "create ",
+        "show me ",
+        "give me ",
+        "i want ",
+        "please ",
+        "she's ",
+        "she is ",
+        "he's ",
+        "he is ",
+    ];
+    HEADS.iter().any(|h| lower.starts_with(h))
+}
+
+/// `auto` detects from the line; `tags` never rewrite; `nl` always maps to matrix tags.
+pub fn resolve_prompt_format(pref: &str, prompt: &str) -> &'static str {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "tags" | "tag" | "sd" => "tags",
+        "nl" | "natural" | "english" | "prose" => "nl",
+        _ => {
+            if looks_like_tag_prompt(&prompt.to_ascii_lowercase()) {
+                "tags"
+            } else {
+                "nl"
+            }
+        }
+    }
 }
 
 /// Whole message is "do that again", not a sentence that happens to say again.
@@ -2106,6 +2165,39 @@ mod tests {
         assert_eq!(
             dolphin_pin.model,
             "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+        );
+    }
+
+    #[test]
+    fn tag_prompt_detects_short_lists_and_rejects_english() {
+        assert!(looks_like_tag_prompt(
+            "1girl, solo, looking at viewer, beach, night"
+        ));
+        assert!(looks_like_tag_prompt(
+            "kissing, blonde hair, beach, night, long sleeves"
+        ));
+        assert!(!looks_like_tag_prompt(
+            "draw her standing on a beach at night in long sleeves, kissing, with blonde hair"
+        ));
+        assert!(!looks_like_tag_prompt("hello, how are you"));
+        assert!(!looks_like_tag_prompt(
+            "forest clearing, cute front-view game sprite, bright colors"
+        ));
+        assert_eq!(
+            resolve_prompt_format("tags", "draw her on a beach at night"),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format("nl", "1girl, solo, looking at viewer"),
+            "nl"
+        );
+        assert_eq!(
+            resolve_prompt_format("auto", "kissing, blonde hair, beach, night, long sleeves"),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format("auto", "draw her standing on a beach at night, kissing"),
+            "nl"
         );
     }
 }
