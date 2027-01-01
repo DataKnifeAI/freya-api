@@ -49,6 +49,66 @@ pub struct TagMatrix {
     pub setting_roots: Vec<String>,
     #[serde(default)]
     pub aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub appearance_mods: Vec<String>,
+    #[serde(default)]
+    pub background_mods: Vec<String>,
+    #[serde(default)]
+    pub from_rel: Vec<String>,
+    #[serde(default)]
+    pub creature_mods: Vec<String>,
+    #[serde(default)]
+    pub creature_parts: Vec<String>,
+    #[serde(default)]
+    pub quality_mods: Vec<String>,
+    #[serde(default)]
+    pub quality_parts: Vec<String>,
+    #[serde(default)]
+    pub looking_rel: Vec<String>,
+    #[serde(default)]
+    pub face_state_mods: Vec<String>,
+    #[serde(default)]
+    pub face_state_parts: Vec<String>,
+    #[serde(default)]
+    pub camera_mods: Vec<String>,
+    #[serde(default)]
+    pub camera_tails: Vec<String>,
+    #[serde(default)]
+    pub quality_heads: Vec<String>,
+    #[serde(default)]
+    pub quality_tails: Vec<String>,
+    #[serde(default)]
+    pub style_mods: Vec<String>,
+    #[serde(default)]
+    pub style_parts: Vec<String>,
+    #[serde(default)]
+    pub hair_suffixes: Vec<String>,
+    #[serde(default)]
+    pub mark_mods: Vec<String>,
+    #[serde(default)]
+    pub mark_parts: Vec<String>,
+    #[serde(default)]
+    pub expression_mods: Vec<String>,
+    #[serde(default)]
+    pub expression_parts: Vec<String>,
+    #[serde(default)]
+    pub nipple_mods: Vec<String>,
+    #[serde(default)]
+    pub count_heads: Vec<String>,
+    #[serde(default)]
+    pub count_tails: Vec<String>,
+    #[serde(default)]
+    pub sky_mods: Vec<String>,
+    #[serde(default)]
+    pub sex_mods: Vec<String>,
+    #[serde(default)]
+    pub region_mods: Vec<String>,
+    #[serde(default)]
+    pub region_parts: Vec<String>,
+    #[serde(default)]
+    pub limb_mods: Vec<String>,
+    #[serde(default)]
+    pub limb_tails: Vec<String>,
 }
 
 fn norm(tag: &str) -> String {
@@ -56,6 +116,10 @@ fn norm(tag: &str) -> String {
 }
 
 fn set_of(items: &[String]) -> HashSet<String> {
+    items.iter().map(|s| norm(s)).collect()
+}
+
+fn set_strs(items: &[&str]) -> HashSet<String> {
     items.iter().map(|s| norm(s)).collect()
 }
 
@@ -89,7 +153,30 @@ fn pair(unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool
     false
 }
 
+fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<String>) -> bool {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.len() == 2 && lefts.contains(&norm(words[0])) && rights.contains(&norm(words[1])) {
+        return true;
+    }
+    for sep in ['_', '-'] {
+        if let Some((head, last)) = unders.rsplit_once(sep) {
+            if head.is_empty() || last.is_empty() {
+                continue;
+            }
+            let first = head.split(sep).next().unwrap_or("");
+            if lefts.contains(first) && rights.contains(last) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
+    lookup_role_inner(matrix, tag, true)
+}
+
+fn lookup_role_inner(matrix: &TagMatrix, tag: &str, follow_alias: bool) -> Option<String> {
     let raw = tag.trim().to_ascii_lowercase();
     if raw.is_empty() {
         return None;
@@ -115,20 +202,64 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
         return Some(r.clone());
     }
 
+    if follow_alias {
+        let dest = matrix
+            .aliases
+            .get(&raw)
+            .or_else(|| matrix.aliases.get(&unders))
+            .or_else(|| matrix.aliases.get(&spaced))
+            .cloned();
+        if let Some(dest) = dest {
+            let d = dest.trim().to_ascii_lowercase();
+            if !d.is_empty() && d != raw {
+                let d_under = norm(&d);
+                let d_space = d.replace('_', " ");
+                if let Some(r) = idx
+                    .get(&d)
+                    .or_else(|| idx.get(&d_under))
+                    .or_else(|| idx.get(&d_space))
+                {
+                    return Some(r.clone());
+                }
+                if let Some(r) = lookup_role_inner(matrix, &d, false) {
+                    return Some(r);
+                }
+            }
+        }
+    }
+
+    let garments = set_of(&matrix.garment_roots);
+    if garments.contains(&unders) {
+        return Some("outfit".into());
+    }
+    if set_of(&matrix.body_roots).contains(&unders) {
+        return Some("body".into());
+    }
+    if set_of(&matrix.appearance_roots).contains(&unders) {
+        return Some("identity".into());
+    }
+    if set_of(&matrix.setting_roots).contains(&unders) {
+        return Some("setting".into());
+    }
+
     let counts = set_of(&matrix.counts);
     let subjects = set_of(&matrix.subjects);
     let mut count_l: Vec<String> = counts.into_iter().collect();
     count_l.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for c in &count_l {
-        if unders.starts_with(c) && subjects.contains(&unders[c.len()..]) {
-            return Some("count".into());
+        if unders.starts_with(c) {
+            let rest = unders[c.len()..]
+                .strip_prefix('_')
+                .unwrap_or(&unders[c.len()..]);
+            if subjects.contains(rest) {
+                return Some("count".into());
+            }
         }
     }
     if pair(&unders, &set_of(&matrix.keys), &set_of(&matrix.values)) {
         return Some("quality".into());
     }
 
-    let garments = set_of(&matrix.garment_roots);
     let blocked = set_of(&matrix.not_garment_suffix);
     for sep in ['_', '-'] {
         if let Some((head, last)) = unders.rsplit_once(sep) {
@@ -188,6 +319,109 @@ pub fn lookup_role(matrix: &TagMatrix, tag: &str) -> Option<String> {
             if colors.contains(&norm(first)) && settings.contains(&norm(last)) {
                 return Some("setting".into());
             }
+        }
+    }
+
+    let extra: [(&str, HashSet<String>, HashSet<String>); 20] = [
+        (
+            "quality",
+            set_of(&matrix.quality_mods),
+            set_of(&matrix.quality_parts),
+        ),
+        (
+            "identity",
+            set_of(&matrix.appearance_mods),
+            set_of(&matrix.appearance_roots),
+        ),
+        (
+            "setting",
+            set_of(&matrix.background_mods),
+            set_of(&matrix.setting_roots),
+        ),
+        ("camera", set_strs(&["from"]), set_of(&matrix.from_rel)),
+        (
+            "identity",
+            set_of(&matrix.creature_mods),
+            if matrix.creature_parts.is_empty() {
+                set_strs(&["ears", "tail"])
+            } else {
+                set_of(&matrix.creature_parts)
+            },
+        ),
+        (
+            "camera",
+            set_strs(&["looking"]),
+            set_of(&matrix.looking_rel),
+        ),
+        (
+            "camera",
+            set_of(&matrix.face_state_mods),
+            set_of(&matrix.face_state_parts),
+        ),
+        (
+            "camera",
+            set_of(&matrix.camera_mods),
+            set_of(&matrix.camera_tails),
+        ),
+        (
+            "quality",
+            set_of(&matrix.quality_heads),
+            set_of(&matrix.quality_tails),
+        ),
+        (
+            "identity",
+            set_of(&matrix.style_mods),
+            set_of(&matrix.style_parts),
+        ),
+        (
+            "identity",
+            set_strs(&["hair"]),
+            set_of(&matrix.hair_suffixes),
+        ),
+        (
+            "identity",
+            set_of(&matrix.mark_mods),
+            set_of(&matrix.mark_parts),
+        ),
+        (
+            "camera",
+            set_of(&matrix.expression_mods),
+            set_of(&matrix.expression_parts),
+        ),
+        (
+            "body",
+            set_of(&matrix.nipple_mods),
+            set_strs(&["nipples", "areolae"]),
+        ),
+        (
+            "count",
+            set_of(&matrix.count_heads),
+            set_of(&matrix.count_tails),
+        ),
+        ("setting", set_of(&matrix.sky_mods), set_strs(&["sky"])),
+        ("act", set_of(&matrix.sex_mods), set_strs(&["sex"])),
+        (
+            "act",
+            set_strs(&["completely"]),
+            set_strs(&["nude"]),
+        ),
+        (
+            "body",
+            set_of(&matrix.region_mods),
+            set_of(&matrix.region_parts),
+        ),
+        (
+            "camera",
+            set_of(&matrix.limb_mods),
+            set_of(&matrix.limb_tails),
+        ),
+    ];
+    for (role, left, right) in &extra {
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        if two_word(&raw, &unders, left, right) {
+            return Some((*role).into());
         }
     }
     None
@@ -656,7 +890,7 @@ mod tests {
               },
               "colors": ["red", "blonde"],
               "garment_roots": ["shirt"],
-              "counts": ["1", "2", "3"],
+              "counts": ["1", "2", "3", "multiple"],
               "subjects": ["girl", "girls"],
               "keys": ["score"],
               "values": ["9"],
@@ -664,6 +898,18 @@ mod tests {
               "body_roots": ["breasts"],
               "appearance_roots": ["hair", "eyes", "skin"],
               "setting_roots": ["background"],
+              "appearance_mods": ["long", "shiny"],
+              "from_rel": ["behind"],
+              "creature_mods": ["fox"],
+              "quality_mods": ["detailed"],
+              "quality_parts": ["eyes"],
+              "camera_mods": ["cowboy"],
+              "camera_tails": ["shot"],
+              "count_heads": ["male"],
+              "count_tails": ["focus"],
+              "sky_mods": ["night"],
+              "limb_mods": ["arm"],
+              "limb_tails": ["up"],
               "aliases": {
                 "smirking": "smirk",
                 "looking at the viewer": "looking at viewer",
@@ -690,6 +936,14 @@ mod tests {
             Some("setting")
         );
         assert_eq!(lookup_role(&m, "red skin").as_deref(), Some("identity"));
+        assert_eq!(lookup_role(&m, "from behind").as_deref(), Some("camera"));
+        assert_eq!(lookup_role(&m, "fox ears").as_deref(), Some("identity"));
+        assert_eq!(lookup_role(&m, "detailed eyes").as_deref(), Some("quality"));
+        assert_eq!(lookup_role(&m, "male focus").as_deref(), Some("count"));
+        assert_eq!(lookup_role(&m, "night sky").as_deref(), Some("setting"));
+        assert_eq!(lookup_role(&m, "arm up").as_deref(), Some("camera"));
+        assert_eq!(lookup_role(&m, "multiple girls").as_deref(), Some("count"));
+        assert_eq!(lookup_role(&m, "long hair").as_deref(), Some("identity"));
         assert!(lookup_role(&m, "mystery").is_none());
     }
 
