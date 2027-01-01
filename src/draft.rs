@@ -2192,6 +2192,72 @@ fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
     }
 }
 
+fn assumption_cancelled(ask: &str, negative: &str, tag: &str) -> bool {
+    if phrase_present(negative, tag) {
+        return true;
+    }
+    let ask_l = ask.to_ascii_lowercase();
+    let tag_l = tag.to_ascii_lowercase();
+    for part in ask_l.split([',', ';']) {
+        let p = part.trim();
+        for prefix in ["no ", "not ", "without ", "dont ", "don't "] {
+            let Some(rest) = p.strip_prefix(prefix) else {
+                continue;
+            };
+            let rest = rest
+                .trim_start_matches("a ")
+                .trim_start_matches("an ")
+                .trim_start_matches("the ")
+                .trim();
+            if rest.eq_ignore_ascii_case(&tag_l) || phrase_present(rest, tag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Generic nude: stamp common anatomy after `nude`. Cancelled tokens go to
+/// negativePrompt instead of the positive stamp.
+pub fn apply_adult_assumptions(
+    prompt: &str,
+    ask: &str,
+    negative: &str,
+    assumptions: &crate::tag_roles::AdultAssumptions,
+) -> (String, Vec<String>) {
+    if !scene_drops_outfit_tags(prompt) && !scene_drops_outfit_tags(ask) {
+        return (prompt.to_string(), Vec::new());
+    }
+    let (girl, boy) = prompt_wants_girl_boy(prompt);
+    let mut want: Vec<String> = assumptions.always.clone();
+    if girl {
+        want.extend(assumptions.girl.iter().cloned());
+    }
+    if boy {
+        want.extend(assumptions.boy.iter().cloned());
+    }
+    let mut keep = Vec::new();
+    let mut cancel = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for tag in want {
+        let key = tag.to_ascii_lowercase();
+        if seen.iter().any(|s| s == &key) {
+            continue;
+        }
+        seen.push(key);
+        if assumption_cancelled(ask, negative, &tag) {
+            if !phrase_present(prompt, &tag) {
+                cancel.push(tag);
+            }
+            continue;
+        }
+        if !phrase_present(prompt, &tag) {
+            keep.push(tag);
+        }
+    }
+    (insert_tags_after_nude(prompt, &keep), cancel)
+}
+
 pub(crate) fn looks_like_wardrobe_token(token: &str) -> bool {
     const MARK: &[&str] = &[
         "leotard",
@@ -5092,6 +5158,47 @@ mod tests {
         let pose_l = pose.to_ascii_lowercase();
         assert!(pose_l.contains("holding staff"), "{pose}");
         assert!(!pose_l.contains("leotard"), "{pose}");
+    }
+
+    #[test]
+    fn apply_adult_assumptions_stamps_girl_anatomy_and_cancels_to_negative() {
+        let a = crate::tag_roles::AdultAssumptions::default().or_default();
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo",
+            "another one, nude, 1girl, solo",
+            "",
+            &a,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{out}");
+        assert!(lower.contains("nipples"), "{out}");
+        assert!(lower.contains("pussy"), "{out}");
+        assert!(!lower.contains("penis"), "{out}");
+        assert!(cancel.is_empty(), "{cancel:?}");
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo",
+            "another one, nude, no nipples",
+            "",
+            &a,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{out}");
+        assert!(!lower.contains("nipples"), "{out}");
+        assert_eq!(cancel, vec!["nipples".to_string()]);
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1boy, solo",
+            "nude, 1boy",
+            "pussy, nipples",
+            &a,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("penis"), "{out}");
+        assert!(!lower.contains("nipples"), "{out}");
+        assert!(!lower.contains("pussy"), "{out}");
+        assert!(cancel.iter().any(|t| t == "nipples"), "{cancel:?}");
+        let (sfw, cancel) = apply_adult_assumptions("1girl, solo, smile", "1girl, solo, smile", "", &a);
+        assert!(!sfw.to_ascii_lowercase().contains("nipples"), "{sfw}");
+        assert!(cancel.is_empty());
     }
 
     #[test]
