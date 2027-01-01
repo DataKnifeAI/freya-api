@@ -2192,6 +2192,107 @@ fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
     }
 }
 
+fn cancel_prefix_token(part: &str) -> Option<String> {
+    let lower = part.trim().to_ascii_lowercase();
+    for prefix in ["no ", "not ", "false ", "remove ", "without "] {
+        let Some(rest) = lower.strip_prefix(prefix) else {
+            continue;
+        };
+        let rest = rest
+            .trim_start_matches("a ")
+            .trim_start_matches("an ")
+            .trim_start_matches("the ")
+            .trim();
+        if rest.is_empty() || rest.split_whitespace().count() > 4 {
+            continue;
+        }
+        return Some(rest.to_string());
+    }
+    None
+}
+
+/// Chat `no nipples` / `remove navel` / `false pussy` → bare tokens to drop.
+pub fn prompt_cancel_tokens(ask: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in ask.split([',', ';']) {
+        if let Some(tag) = cancel_prefix_token(part) {
+            if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&tag)) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
+
+fn assumption_cancelled(ask: &str, negative: &str, tag: &str) -> bool {
+    phrase_present(negative, tag)
+        || prompt_cancel_tokens(ask)
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(tag) || phrase_present(t, tag))
+}
+
+/// Drop cancelled tokens (and `no X` clauses) from the built positive stamp.
+pub fn drop_cancelled_tags(prompt: &str, cancels: &[String]) -> String {
+    if cancels.is_empty() {
+        return prompt.to_string();
+    }
+    prompt
+        .split(',')
+        .map(str::trim)
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            if cancel_prefix_token(part).is_some() {
+                return false;
+            }
+            !cancels
+                .iter()
+                .any(|c| anatomy_tag_duplicate(part, c) || phrase_present(part, c))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Generic nude: stamp common anatomy after `nude`. Cancelled tokens go to
+/// negativePrompt instead of the positive stamp.
+pub fn apply_adult_assumptions(
+    prompt: &str,
+    ask: &str,
+    negative: &str,
+    assumptions: &crate::tag_roles::AdultAssumptions,
+) -> (String, Vec<String>) {
+    if !scene_drops_outfit_tags(prompt) {
+        return (prompt.to_string(), Vec::new());
+    }
+    let (girl, boy) = prompt_wants_girl_boy(prompt);
+    let mut want: Vec<String> = assumptions.always.clone();
+    if girl {
+        want.extend(assumptions.girl.iter().cloned());
+    }
+    if boy {
+        want.extend(assumptions.boy.iter().cloned());
+    }
+    let mut keep = Vec::new();
+    let mut cancel = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for tag in want {
+        let key = tag.to_ascii_lowercase();
+        if seen.iter().any(|s| s == &key) {
+            continue;
+        }
+        seen.push(key);
+        if assumption_cancelled(ask, negative, &tag) {
+            cancel.push(tag);
+            continue;
+        }
+        if !phrase_present(prompt, &tag) {
+            keep.push(tag);
+        }
+    }
+    (insert_tags_after_nude(prompt, &keep), cancel)
+}
+
 pub(crate) fn looks_like_wardrobe_token(token: &str) -> bool {
     const MARK: &[&str] = &[
         "leotard",
@@ -3173,7 +3274,7 @@ pub fn either_subject_pair(message: &str) -> Option<(String, String)> {
 /// A correction names a second subject. Ask which one to keep.
 pub fn correction_subject_pair(message: &str) -> Option<(String, String)> {
     let lower = message.to_ascii_lowercase();
-    if !(lower.contains(", no") || lower.contains(" no,") || lower.contains("instead")) {
+    if !(lower.contains(", no,") || lower.contains(" no,") || lower.contains("instead")) {
         return None;
     }
     let subjects = distinct_user_subjects(message);
@@ -5092,6 +5193,69 @@ mod tests {
         let pose_l = pose.to_ascii_lowercase();
         assert!(pose_l.contains("holding staff"), "{pose}");
         assert!(!pose_l.contains("leotard"), "{pose}");
+    }
+
+    #[test]
+    fn apply_adult_assumptions_stamps_girl_anatomy_and_cancels_to_negative() {
+        let a = crate::tag_roles::AdultAssumptions::default().or_default();
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo",
+            "another one, nude, 1girl, solo",
+            "",
+            &a,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{out}");
+        assert!(lower.contains("nipples"), "{out}");
+        assert!(lower.contains("pussy"), "{out}");
+        assert!(!lower.contains("penis"), "{out}");
+        assert!(cancel.is_empty(), "{cancel:?}");
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo",
+            "another one, nude, 1girl, solo",
+            "nipples",
+            &a,
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{out}");
+        assert!(!lower.contains("nipples"), "{out}");
+        assert_eq!(cancel, vec!["nipples".to_string()]);
+        let (out, cancel) =
+            apply_adult_assumptions("nude, 1boy, solo", "nude, 1boy", "pussy, nipples", &a);
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("penis"), "{out}");
+        assert!(!lower.contains("nipples"), "{out}");
+        assert!(!lower.contains("pussy"), "{out}");
+        assert!(cancel.iter().any(|t| t == "nipples"), "{cancel:?}");
+        let (sfw, cancel) =
+            apply_adult_assumptions("1girl, solo, smile", "1girl, solo, smile", "", &a);
+        assert!(!sfw.to_ascii_lowercase().contains("nipples"), "{sfw}");
+        assert!(cancel.is_empty());
+        let (skip, cancel) =
+            apply_adult_assumptions("1girl, solo, smile", "another one, nude, 1girl", "", &a);
+        assert_eq!(skip, "1girl, solo, smile");
+        assert!(cancel.is_empty());
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo, nipples, navel",
+            "another one, nude, 1girl, solo, no nipples",
+            "",
+            &a,
+        );
+        let stripped = drop_cancelled_tags(&out, &cancel);
+        let lower = stripped.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{stripped}");
+        assert!(!lower.contains("nipples"), "{stripped}");
+        assert!(!lower.contains("no nipples"), "{stripped}");
+        assert!(cancel.iter().any(|t| t == "nipples"), "{cancel:?}");
+    }
+
+    #[test]
+    fn correction_subject_pair_ignores_no_anatomy_tags() {
+        assert!(correction_subject_pair("another one, nude, 1girl, solo, no nipples").is_none());
+        assert!(
+            correction_subject_pair("another one, nude, 1girl, solo, nipples, navel").is_none()
+        );
+        assert!(correction_subject_pair("Draw a cat, no, the dog").is_some());
     }
 
     #[test]

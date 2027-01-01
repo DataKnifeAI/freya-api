@@ -109,6 +109,32 @@ pub struct TagMatrix {
     pub limb_mods: Vec<String>,
     #[serde(default)]
     pub limb_tails: Vec<String>,
+    #[serde(default)]
+    pub adult_assumptions: AdultAssumptions,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct AdultAssumptions {
+    #[serde(default)]
+    pub always: Vec<String>,
+    #[serde(default)]
+    pub girl: Vec<String>,
+    #[serde(default)]
+    pub boy: Vec<String>,
+}
+
+impl AdultAssumptions {
+    pub fn or_default(self) -> Self {
+        if self.always.is_empty() && self.girl.is_empty() && self.boy.is_empty() {
+            Self {
+                always: vec!["navel".into(), "nipples".into()],
+                girl: vec!["pussy".into()],
+                boy: vec!["penis".into()],
+            }
+        } else {
+            self
+        }
+    }
 }
 
 fn norm(tag: &str) -> String {
