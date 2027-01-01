@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub struct DiffusionWorkerClient {
@@ -81,6 +81,19 @@ impl DiffusionWorkerClient {
         } else {
             None
         }
+    }
+
+    pub async fn unload(&self) -> Result<Value> {
+        let resp = self
+            .apply_auth(self.http.post(format!("{}/v1/unload", self.base)))
+            .send()
+            .await
+            .context("worker unload")?;
+        if !resp.status().is_success() {
+            let t = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("worker unload failed: {t}"));
+        }
+        Ok(resp.json().await.unwrap_or(json!({ "ok": true, "loadedInVram": false })))
     }
 
     pub async fn list_loras(&self) -> Result<Vec<LocalAsset>> {
