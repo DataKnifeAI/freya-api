@@ -3219,7 +3219,7 @@ pub fn either_subject_pair(message: &str) -> Option<(String, String)> {
 /// A correction names a second subject. Ask which one to keep.
 pub fn correction_subject_pair(message: &str) -> Option<(String, String)> {
     let lower = message.to_ascii_lowercase();
-    if !(lower.contains(", no") || lower.contains(" no,") || lower.contains("instead")) {
+    if !(lower.contains(", no,") || lower.contains(" no,") || lower.contains("instead")) {
         return None;
     }
     let subjects = distinct_user_subjects(message);
@@ -5176,6 +5176,19 @@ mod tests {
             apply_adult_assumptions("1girl, solo, smile", "another one, nude, 1girl", "", &a);
         assert_eq!(skip, "1girl, solo, smile");
         assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn correction_subject_pair_ignores_no_anatomy_tags() {
+        assert!(correction_subject_pair(
+            "another one, nude, 1girl, solo, no nipples"
+        )
+        .is_none());
+        assert!(correction_subject_pair(
+            "another one, nude, 1girl, solo, nipples, navel"
+        )
+        .is_none());
+        assert!(correction_subject_pair("Draw a cat, no, the dog").is_some());
     }
 
     #[test]
