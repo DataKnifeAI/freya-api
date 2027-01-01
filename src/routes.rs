@@ -5609,14 +5609,15 @@ async fn chat_run(
         )
     } else if estimate_ok
         && selects_still_generation(
-        req.confirm,
-        keep_interview,
-        media_ask,
-        route.modality.is_still_image(),
-        crate::router::message_is_chat_not_media(&req.message),
-        heuristic_generate,
-        flow,
-    ) {
+            req.confirm,
+            keep_interview,
+            media_ask,
+            route.modality.is_still_image(),
+            crate::router::message_is_chat_not_media(&req.message),
+            heuristic_generate,
+            flow,
+        )
+    {
         draft = crate::draft::apply_message(&draft, &req.message, flow);
         draft_applied = true;
         if let Some(e) = crate::draft::enhance_for_ready_message(&req.message) {
