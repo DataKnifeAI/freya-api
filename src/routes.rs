@@ -847,6 +847,34 @@ pub async fn worker_unload(State(state): State<AppState>) -> ApiResult<Json<Valu
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TagsMapRequest {
+    #[serde(default)]
+    pub text: String,
+}
+
+pub async fn tags_map(
+    State(state): State<AppState>,
+    Json(req): Json<TagsMapRequest>,
+) -> ApiResult<Json<Value>> {
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Ok(Json(json!({ "prompt": "", "mapped": false })));
+    }
+    let (tags_url, tags_ttl) = {
+        let cfg = state.config.read().await;
+        (cfg.tags_url.clone(), cfg.tags_refresh_secs)
+    };
+    let matrix = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await;
+    let mapped = matrix
+        .as_ref()
+        .and_then(|m| crate::tag_roles::prompt_from_natural(&text, m));
+    Ok(Json(json!({
+        "prompt": mapped.clone().unwrap_or(text),
+        "mapped": mapped.is_some(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistRequest {
     pub mode: String,
@@ -996,6 +1024,12 @@ pub struct ChatRequest {
     /// Composer Auto / Tags / NL. Empty uses Settings alignment.
     #[serde(default)]
     pub prompt_format: Option<String>,
+    /// Auto/YOLO: generate even when the estimator is too low / too high.
+    #[serde(default)]
+    pub force_generate: bool,
+    /// Client estimator band: `low` | `balanced` | `high`.
+    #[serde(default)]
+    pub estimate_level: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -5434,7 +5468,25 @@ async fn chat_run(
     // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
-    if flow == crate::draft::Flow::Interview {
+    let plan_mode = mode == "plan";
+    let yolo_mode = mode == "yolo";
+    let estimate_ok = plan_mode
+        || yolo_mode
+        || req.force_generate
+        || crate::draft::wants_generate_anyway(&req.message)
+        || req
+            .estimate_level
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("balanced"));
+    if flow == crate::draft::Flow::Interview && !plan_mode {
+        if estimate_ok {
+            flow = if draft.has_prior_generate() {
+                crate::draft::Flow::Iterate
+            } else {
+                crate::draft::Flow::Generate
+            };
+        }
+    } else if flow == crate::draft::Flow::Interview {
         let hints = pin_hints(&req.loras);
         if crate::draft::pinned_character_pose_turn(
             &crate::draft::strip_agent_wrappers(&req.message),
@@ -5449,6 +5501,7 @@ async fn chat_run(
     }
     let mut converse_draft_patch: Option<Value> = None;
     let mut converse_questions: Option<Value> = None;
+
     let mut draft_applied = false;
 
     // When heuristics force a media fast-path, treat as generate (or iterate on reuse).
@@ -5475,9 +5528,10 @@ async fn chat_run(
 
     // Help-me / open requests stay in interview even when the wording also
     // matches a still or motion ask ("help me make a picture").
-    let keep_interview =
-        flow == crate::draft::Flow::Interview && !crate::draft::wants_generate_anyway(&req.message);
-    let heuristic_generate = heuristic_generate && !keep_interview;
+    let keep_interview = plan_mode
+        && flow == crate::draft::Flow::Interview
+        && !crate::draft::wants_generate_anyway(&req.message);
+    let heuristic_generate = heuristic_generate && !keep_interview && (plan_mode || estimate_ok);
 
     if heuristic_generate {
         flow = if draft.has_prior_generate() && crate::draft::looks_like_delta(&req.message) {
@@ -7176,7 +7230,12 @@ async fn chat_run(
     // Interview answer chips for Workspace. Confirm / hold / pin-conflict first.
     // classified_fail_questions overlays recover (and keeps conflict) so Generate
     // cannot retry the same file after a classified 500.
-    let mut questions = if let Some(question) = conflict_question.clone() {
+    // Plan mode: interview chips. Auto/YOLO: recover chips only; refine via estimator.
+    let questions = if let Some(qs) = fail_questions {
+        qs
+    } else if !plan_mode {
+        Vec::new()
+    } else if let Some(question) = conflict_question.clone() {
         vec![question]
     } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
         Vec::new()
@@ -7188,9 +7247,6 @@ async fn chat_run(
             has_generate_action || !artifacts.is_empty(),
         )
     };
-    if let Some(qs) = fail_questions {
-        questions = qs;
-    }
 
     Ok(json!({
         "reply": reply,
