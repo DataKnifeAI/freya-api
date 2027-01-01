@@ -2606,7 +2606,7 @@ async fn execute_chat_action(
             {
                 let (tags, negatives) =
                     community_shared_tags_for_pins(state, pinned, &settings_prompt).await;
-                let mut base = prompt.clone();
+                let base = prompt.clone();
                 let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
                     crate::draft::merge_prompt_with_shared_tags(&base, &tags)
