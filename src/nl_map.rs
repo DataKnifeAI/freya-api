@@ -251,7 +251,10 @@ mod tests {
         ];
         let got = merge_llm_only(request, None, &llm).expect("mapped");
         let lower = got.to_ascii_lowercase();
-        assert!(lower.contains("beach") && lower.contains("kissing"), "{got}");
+        assert!(
+            lower.contains("beach") && lower.contains("kissing"),
+            "{got}"
+        );
         assert!(!lower.contains("nipples"), "{got}");
         assert!(!lower.contains("draw her"), "{got}");
     }
