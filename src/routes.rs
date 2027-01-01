@@ -8134,12 +8134,13 @@ async fn run_generate(state: &AppState, mut req: GenerateRequest) -> ApiResult<s
         }
     }
     let pack = state.config.read().await.studio.job_pack.clone();
-    if req
-        .size
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
+    if crate::job_pack::applies_still_pack(req.kind.as_deref(), req.modality.as_deref())
+        && req
+            .size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
     {
         if let Some(sz) = crate::job_pack::resolve_size(None, req.kind.as_deref(), pack.as_ref()) {
             req.size = Some(sz);

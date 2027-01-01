@@ -120,6 +120,21 @@ pub fn resolve_size(
         .map(str::to_string)
 }
 
+/// Job-pack size/kind presets are stills only. GIF/video omit size on purpose.
+pub fn applies_still_pack(kind: Option<&str>, modality: Option<&str>) -> bool {
+    if kind.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+    !matches!(
+        modality
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "gif" | "video" | "i2v"
+    )
+}
+
 pub fn normalize_pack(mut pack: JobPack) -> Result<JobPack, String> {
     pack.id = pack.id.trim().to_string();
     if pack.id.len() > 64 {
@@ -191,6 +206,16 @@ mod tests {
             resolve_size(None, None, Some(&kind_only)).as_deref(),
             Some("512x512")
         );
+    }
+
+    #[test]
+    fn still_pack_does_not_apply_to_gif_or_video() {
+        assert!(applies_still_pack(None, None));
+        assert!(applies_still_pack(Some("tile"), Some("gif")));
+        assert!(!applies_still_pack(None, Some("gif")));
+        assert!(!applies_still_pack(None, Some("VIDEO")));
+        assert!(!applies_still_pack(None, Some("i2v")));
+        assert!(applies_still_pack(Some("bust"), None));
     }
 
     #[test]
