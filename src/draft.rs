@@ -2225,7 +2225,7 @@ pub fn apply_adult_assumptions(
     negative: &str,
     assumptions: &crate::tag_roles::AdultAssumptions,
 ) -> (String, Vec<String>) {
-    if !scene_drops_outfit_tags(prompt) && !scene_drops_outfit_tags(ask) {
+    if !scene_drops_outfit_tags(prompt) {
         return (prompt.to_string(), Vec::new());
     }
     let (girl, boy) = prompt_wants_girl_boy(prompt);
@@ -5191,6 +5191,10 @@ mod tests {
         let (sfw, cancel) =
             apply_adult_assumptions("1girl, solo, smile", "1girl, solo, smile", "", &a);
         assert!(!sfw.to_ascii_lowercase().contains("nipples"), "{sfw}");
+        assert!(cancel.is_empty());
+        let (skip, cancel) =
+            apply_adult_assumptions("1girl, solo, smile", "another one, nude, 1girl", "", &a);
+        assert_eq!(skip, "1girl, solo, smile");
         assert!(cancel.is_empty());
     }
 
