@@ -2594,8 +2594,7 @@ async fn execute_chat_action(
                     )
                 };
                 if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
-                    let exact =
-                        crate::tag_roles::prompt_from_natural(&settings_prompt, &matrix);
+                    let exact = crate::tag_roles::prompt_from_natural(&settings_prompt, &matrix);
                     let client = state.openrouter.read().await.clone();
                     if let Some(tagged) = crate::nl_map::map_natural(
                         &client,
