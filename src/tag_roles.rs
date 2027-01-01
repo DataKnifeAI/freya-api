@@ -169,7 +169,7 @@ fn two_word(raw: &str, unders: &str, lefts: &HashSet<String>, rights: &HashSet<S
         return true;
     }
     for sep in ['_', '-'] {
-        if let Some((first, last)) = split2(&unders, sep) {
+        if let Some((first, last)) = split2(unders, sep) {
             if lefts.contains(first) && rights.contains(last) {
                 return true;
             }
