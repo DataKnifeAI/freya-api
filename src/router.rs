@@ -2192,10 +2192,7 @@ mod tests {
             "nl"
         );
         assert_eq!(
-            resolve_prompt_format(
-                "auto",
-                "kissing, blonde hair, beach, night, long sleeves"
-            ),
+            resolve_prompt_format("auto", "kissing, blonde hair, beach, night, long sleeves"),
             "tags"
         );
         assert_eq!(

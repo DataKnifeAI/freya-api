@@ -935,6 +935,9 @@ pub struct ChatRequest {
     pub actions: Vec<ChatActionIn>,
     #[serde(default)]
     pub loras: Vec<LoraIn>,
+    /// Composer Auto / Tags / NL. Empty uses Settings alignment.
+    #[serde(default)]
+    pub prompt_format: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2596,7 +2599,8 @@ async fn execute_chat_action(
                         (cfg.tags_url.clone(), cfg.tags_refresh_secs)
                     };
                     if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
-                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix) {
+                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix)
+                        {
                             base = tagged;
                         }
                     }
@@ -6402,6 +6406,29 @@ async fn chat_run(
         }
         if used == "1024x1024" && !reply.to_ascii_lowercase().contains("square") {
             reply = format!("{reply} Square, since no aspect was named.");
+        }
+    }
+    {
+        let fmt = req
+            .prompt_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(alignment.local_prompt_format.as_str());
+        for action in &mut planned {
+            if action.action_type != "generate_image" {
+                continue;
+            }
+            if let Some(obj) = action.args.as_object_mut() {
+                let has = obj
+                    .get("promptFormat")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has {
+                    obj.insert("promptFormat".into(), json!(fmt));
+                }
+            }
         }
     }
     if crate::draft::locked_logo_ask(&req.message) {
