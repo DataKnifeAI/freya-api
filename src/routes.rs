@@ -51,12 +51,10 @@ pub async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
             cfg.diffusion_worker_url.clone(),
         )
     };
-    let worker_ok = {
-        let w = state.worker.read().await;
-        match w.as_ref() {
-            Some(c) => c.health().await,
-            None => false,
-        }
+    let worker = state.worker.read().await.clone();
+    let worker_ok = match worker.as_ref() {
+        Some(c) => c.health().await,
+        None => false,
     };
     Json(crate::capabilities::capabilities_json(
         crate::capabilities::HealthFlags {
