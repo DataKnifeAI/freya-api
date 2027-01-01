@@ -2192,9 +2192,66 @@ fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
     }
 }
 
+fn cancel_prefix_token(part: &str) -> Option<String> {
+    let lower = part.trim().to_ascii_lowercase();
+    for prefix in ["no ", "not ", "false ", "remove ", "without "] {
+        let Some(rest) = lower.strip_prefix(prefix) else {
+            continue;
+        };
+        let rest = rest
+            .trim_start_matches("a ")
+            .trim_start_matches("an ")
+            .trim_start_matches("the ")
+            .trim();
+        if rest.is_empty() || rest.split_whitespace().count() > 4 {
+            continue;
+        }
+        return Some(rest.to_string());
+    }
+    None
+}
+
+/// Chat `no nipples` / `remove navel` / `false pussy` → bare tokens to drop.
+pub fn prompt_cancel_tokens(ask: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in ask.split([',', ';']) {
+        if let Some(tag) = cancel_prefix_token(part) {
+            if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&tag)) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
+
 fn assumption_cancelled(ask: &str, negative: &str, tag: &str) -> bool {
-    let _ = ask;
     phrase_present(negative, tag)
+        || prompt_cancel_tokens(ask)
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(tag) || phrase_present(t, tag))
+}
+
+/// Drop cancelled tokens (and `no X` clauses) from the built positive stamp.
+pub fn drop_cancelled_tags(prompt: &str, cancels: &[String]) -> String {
+    if cancels.is_empty() {
+        return prompt.to_string();
+    }
+    prompt
+        .split(',')
+        .map(str::trim)
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            if cancel_prefix_token(part).is_some() {
+                return false;
+            }
+            !cancels
+                .iter()
+                .any(|c| anatomy_tag_duplicate(part, c) || phrase_present(part, c))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Generic nude: stamp common anatomy after `nude`. Cancelled tokens go to
@@ -2226,9 +2283,7 @@ pub fn apply_adult_assumptions(
         }
         seen.push(key);
         if assumption_cancelled(ask, negative, &tag) {
-            if !phrase_present(prompt, &tag) {
-                cancel.push(tag);
-            }
+            cancel.push(tag);
             continue;
         }
         if !phrase_present(prompt, &tag) {
@@ -5180,6 +5235,18 @@ mod tests {
             apply_adult_assumptions("1girl, solo, smile", "another one, nude, 1girl", "", &a);
         assert_eq!(skip, "1girl, solo, smile");
         assert!(cancel.is_empty());
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo, nipples, navel",
+            "another one, nude, 1girl, solo, no nipples",
+            "",
+            &a,
+        );
+        let stripped = drop_cancelled_tags(&out, &cancel);
+        let lower = stripped.to_ascii_lowercase();
+        assert!(lower.contains("navel"), "{stripped}");
+        assert!(!lower.contains("nipples"), "{stripped}");
+        assert!(!lower.contains("no nipples"), "{stripped}");
+        assert!(cancel.iter().any(|t| t == "nipples"), "{cancel:?}");
     }
 
     #[test]

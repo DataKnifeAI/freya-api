@@ -2654,12 +2654,21 @@ async fn execute_chat_action(
                             crate::tag_roles::AdultAssumptions::default().or_default()
                         })
                 };
-                let (merged, cancelled) = crate::draft::apply_adult_assumptions(
+                let (merged, mut cancelled) = crate::draft::apply_adult_assumptions(
                     &merged,
                     &settings_prompt,
                     &existing_neg,
                     &assumptions,
                 );
+                for tag in crate::draft::prompt_cancel_tokens(&settings_prompt) {
+                    if !cancelled
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&tag))
+                    {
+                        cancelled.push(tag);
+                    }
+                }
+                let merged = crate::draft::drop_cancelled_tags(&merged, &cancelled);
                 if let Some(obj) = args.as_object_mut() {
                     obj.insert("prompt".into(), json!(merged));
                     obj.insert("promptFormat".into(), json!(resolved));
@@ -2678,13 +2687,19 @@ async fn execute_chat_action(
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        let extra = cancelled.join(", ");
-                        let neg = if cur.is_empty() {
-                            extra
-                        } else {
-                            format!("{cur}, {extra}")
-                        };
-                        obj.insert("negativePrompt".into(), json!(neg));
+                        let extra: Vec<String> = cancelled
+                            .into_iter()
+                            .filter(|t| !crate::draft::phrase_present(&cur, t))
+                            .collect();
+                        if !extra.is_empty() {
+                            let add = extra.join(", ");
+                            let neg = if cur.is_empty() {
+                                add
+                            } else {
+                                format!("{cur}, {add}")
+                            };
+                            obj.insert("negativePrompt".into(), json!(neg));
+                        }
                     }
                 }
             }
