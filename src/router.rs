@@ -2199,5 +2199,16 @@ mod tests {
             resolve_prompt_format("auto", "draw her standing on a beach at night, kissing"),
             "nl"
         );
+        assert_eq!(
+            resolve_prompt_format(
+                "auto",
+                "leela, 1girl, solo, standing, beach, night, kissing"
+            ),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format("nl", "draw her standing on a beach at night, kissing"),
+            "nl"
+        );
     }
 }

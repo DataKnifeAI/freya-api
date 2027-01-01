@@ -14,6 +14,7 @@ mod gallery;
 mod genmeta;
 mod gpu;
 mod k8s_secret;
+mod nl_map;
 mod openrouter;
 mod prefs;
 mod reproduce;

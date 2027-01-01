@@ -2558,13 +2558,67 @@ async fn execute_chat_action(
         }
         "generate_image" => {
             let mut clean_args = action.args.clone();
-            let mut args = clean_args.clone();
             let settings_prompt = clean_args
                 .get("prompt")
                 .and_then(|p| p.as_str())
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let mut args = if clean_args.is_object() {
+                clean_args.clone()
+            } else {
+                let mut o = serde_json::Map::new();
+                if !settings_prompt.is_empty() {
+                    o.insert("prompt".into(), json!(settings_prompt.clone()));
+                }
+                Value::Object(o)
+            };
+            let pref = args
+                .get("promptFormat")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default();
+            let pref = if pref.is_empty() {
+                state
+                    .config
+                    .read()
+                    .await
+                    .alignment_prefs()
+                    .local_prompt_format
+            } else {
+                pref
+            };
+            let resolved = crate::router::resolve_prompt_format(&pref, &settings_prompt);
+            if resolved == "nl" && !settings_prompt.is_empty() {
+                let (tags_url, tags_ttl, router_model) = {
+                    let cfg = state.config.read().await;
+                    let or = state.openrouter.read().await;
+                    (
+                        cfg.tags_url.clone(),
+                        cfg.tags_refresh_secs,
+                        or.configured_router_model().to_string(),
+                    )
+                };
+                if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
+                    let exact = crate::tag_roles::prompt_from_natural(&settings_prompt, &matrix);
+                    let client = state.openrouter.read().await.clone();
+                    if let Some(tagged) = crate::nl_map::map_natural(
+                        &client,
+                        &router_model,
+                        &settings_prompt,
+                        exact.as_deref(),
+                        Some(&matrix),
+                    )
+                    .await
+                    {
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.insert("prompt".into(), json!(tagged));
+                        }
+                    }
+                }
+            }
             crate::draft::stamp_generate_pins(&mut args, &pin_hints(pinned));
             if let Some(prompt) = args
                 .get("prompt")
@@ -2572,39 +2626,8 @@ async fn execute_chat_action(
                 .map(str::to_string)
             {
                 let (tags, negatives) =
-                    community_shared_tags_for_pins(state, pinned, &prompt).await;
-                let mut base = prompt.clone();
-                let pref = args
-                    .get("promptFormat")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        // blocking: we already hold no config lock here
-                        String::new()
-                    });
-                let pref = if pref.is_empty() {
-                    state
-                        .config
-                        .read()
-                        .await
-                        .alignment_prefs()
-                        .local_prompt_format
-                } else {
-                    pref
-                };
-                let resolved = crate::router::resolve_prompt_format(&pref, &base);
-                if resolved == "nl" {
-                    let (tags_url, tags_ttl) = {
-                        let cfg = state.config.read().await;
-                        (cfg.tags_url.clone(), cfg.tags_refresh_secs)
-                    };
-                    if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
-                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix)
-                        {
-                            base = tagged;
-                        }
-                    }
-                }
+                    community_shared_tags_for_pins(state, pinned, &settings_prompt).await;
+                let base = prompt.clone();
                 let merge_shared = !tags.is_empty();
                 let merged = if merge_shared {
                     crate::draft::merge_prompt_with_shared_tags(&base, &tags)
