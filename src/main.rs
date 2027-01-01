@@ -3,6 +3,7 @@
 
 mod auto_matrix;
 mod base_models;
+mod capabilities;
 mod checkpoint;
 mod civitai;
 mod civitai_cache;
@@ -12,6 +13,7 @@ mod draft;
 mod drift;
 mod gallery;
 mod genmeta;
+mod job_pack;
 mod gpu;
 mod k8s_secret;
 mod nl_map;
@@ -85,6 +87,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/assist", post(routes::assist))
         .route("/v1/chat", post(routes::chat))
         .route("/v1/generate", post(routes::generate))
+        .route("/v1/capabilities", get(routes::capabilities))
+        .route(
+            "/v1/job-pack",
+            get(routes::job_pack_get)
+                .put(routes::job_pack_put)
+                .delete(routes::job_pack_delete),
+        )
         .route("/v1/series", post(routes::generate_series))
         .route("/v1/run", post(routes::run))
         .route("/v1/gallery", get(routes::gallery_list))
