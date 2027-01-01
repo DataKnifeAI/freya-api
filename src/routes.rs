@@ -5462,14 +5462,28 @@ async fn chat_run(
     // Capture before apply_message — Iterate must not flip idle→ready and defeat this gate.
     let bare_ack_after_image = crate::draft::bare_ack_suppresses_generate(&draft, &req.message);
     let mut flow = crate::draft::classify(&req.message, &draft);
-    if flow == crate::draft::Flow::Interview {
+    let plan_mode = mode == "plan";
+    if flow == crate::draft::Flow::Interview && !plan_mode {
         flow = if draft.has_prior_generate() {
             crate::draft::Flow::Iterate
         } else {
             crate::draft::Flow::Generate
         };
+    } else if flow == crate::draft::Flow::Interview {
+        let hints = pin_hints(&req.loras);
+        if crate::draft::pinned_character_pose_turn(
+            &crate::draft::strip_agent_wrappers(&req.message),
+            &hints,
+        ) {
+            flow = if draft.has_prior_generate() {
+                crate::draft::Flow::Iterate
+            } else {
+                crate::draft::Flow::Generate
+            };
+        }
     }
     let mut converse_draft_patch: Option<Value> = None;
+    let mut converse_questions: Option<Value> = None;
 
     let mut draft_applied = false;
 
@@ -5497,7 +5511,9 @@ async fn chat_run(
 
     // Help-me / open requests stay in interview even when the wording also
     // matches a still or motion ask ("help me make a picture").
-    let keep_interview = false;
+    let keep_interview = plan_mode
+        && flow == crate::draft::Flow::Interview
+        && !crate::draft::wants_generate_anyway(&req.message);
     let heuristic_generate = heuristic_generate && !keep_interview;
 
     if heuristic_generate {
@@ -5780,7 +5796,7 @@ async fn chat_run(
             }
         }
         converse_draft_patch = parsed.draft_patch;
-        let _ = parsed.questions;
+        converse_questions = parsed.questions;
         (parsed.reply, parsed.actions)
     };
 
@@ -7145,6 +7161,17 @@ async fn chat_run(
         draft.status = "ready".into();
     }
 
+    let has_generate_action = action_results.iter().any(|ar| {
+        matches!(
+            ar.get("type").and_then(|t| t.as_str()),
+            Some("generate_image" | "generate_video" | "run_session")
+        )
+    }) || planned.iter().any(|a| {
+        matches!(
+            a.action_type.as_str(),
+            "generate_image" | "generate_video" | "run_session"
+        )
+    });
     let generate_fail = action_results.iter().find_map(|ar| {
         if ar.get("status").and_then(|s| s.as_str()) != Some("error") {
             return None;
@@ -7186,7 +7213,23 @@ async fn chat_run(
     // Interview answer chips for Workspace. Confirm / hold / pin-conflict first.
     // classified_fail_questions overlays recover (and keeps conflict) so Generate
     // cannot retry the same file after a classified 500.
-    let questions = fail_questions.unwrap_or_default();
+    // Plan mode: interview chips. Auto/YOLO: recover chips only; refine via estimator.
+    let questions = if let Some(qs) = fail_questions {
+        qs
+    } else if !plan_mode {
+        Vec::new()
+    } else if let Some(question) = conflict_question.clone() {
+        vec![question]
+    } else if req.confirm || hold_for_drift || (pending_confirmation && has_generate_action) {
+        Vec::new()
+    } else {
+        crate::draft::resolve_interview_questions(
+            converse_questions.as_ref(),
+            &draft,
+            flow,
+            has_generate_action || !artifacts.is_empty(),
+        )
+    };
 
     Ok(json!({
         "reply": reply,
