@@ -41,6 +41,10 @@ pub fn parse_nl_map_tags(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn already_has(out: &[String], tag: &str) -> bool {
+    out.iter().any(|x| x.eq_ignore_ascii_case(tag))
+}
+
 fn request_supports_tag(request: &str, tag: &str) -> bool {
     let req: Vec<String> = request
         .to_ascii_lowercase()
@@ -99,7 +103,7 @@ pub fn merge_nl_map(
     if let Some(exact) = exact {
         for t in exact.split(',') {
             let t = t.trim();
-            if t.is_empty() || out.iter().any(|x| x == t) {
+            if t.is_empty() || already_has(&out, t) {
                 continue;
             }
             out.push(t.to_string());
@@ -112,7 +116,7 @@ pub fn merge_nl_map(
         if !request_supports_tag(request, &tag) && !request_supports_tag(request, raw) {
             continue;
         }
-        if out.iter().any(|x| x == &tag) {
+        if already_has(&out, &tag) {
             continue;
         }
         out.push(tag);
@@ -152,7 +156,7 @@ pub fn merge_llm_only(request: &str, exact: Option<&str>, llm_tags: &[String]) -
     if let Some(exact) = exact {
         for t in exact.split(',') {
             let t = t.trim();
-            if t.is_empty() || out.iter().any(|x| x == t) {
+            if t.is_empty() || already_has(&out, t) {
                 continue;
             }
             out.push(t.to_string());
@@ -166,7 +170,7 @@ pub fn merge_llm_only(request: &str, exact: Option<&str>, llm_tags: &[String]) -
         if !request_supports_tag(request, &tag) && !request_supports_tag(request, raw) {
             continue;
         }
-        if out.iter().any(|x| x == &tag) {
+        if already_has(&out, &tag) {
             continue;
         }
         out.push(tag);
