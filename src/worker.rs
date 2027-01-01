@@ -83,6 +83,20 @@ impl DiffusionWorkerClient {
         }
     }
 
+    pub async fn unload(&self) -> Result<Value> {
+        let resp = self
+            .apply_auth(self.http.post(format!("{}/v1/unload", self.base)))
+            .send()
+            .await
+            .context("worker unload")?;
+        if !resp.status().is_success() {
+            let t = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("worker unload failed: {t}"));
+        }
+        let v: Value = resp.json().await.context("worker unload body")?;
+        Ok(v)
+    }
+
     pub async fn list_loras(&self) -> Result<Vec<LocalAsset>> {
         self.list_assets("/v1/loras").await
     }
