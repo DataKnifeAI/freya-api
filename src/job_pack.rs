@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct JobLora {
     #[serde(default)]
@@ -67,12 +67,16 @@ pub fn parse_still_kind(raw: &str) -> Result<String, String> {
 
 /// Relative dest only: `tiles/dungeon`, no `..`, no absolute path.
 pub fn sanitize_dest_prefix(raw: &str) -> Result<Option<String>, String> {
-    let t = raw.trim().trim_matches('/');
-    if t.is_empty() {
+    let original = raw.trim();
+    if original.is_empty() {
         return Ok(None);
     }
-    if t.starts_with('/') || t.contains(':') {
+    if original.starts_with('/') || original.contains(':') {
         return Err("destPrefix must be a relative path".into());
+    }
+    let t = original.trim_matches('/');
+    if t.is_empty() {
+        return Ok(None);
     }
     for part in t.split('/') {
         if part.is_empty() || part == "." || part == ".." {

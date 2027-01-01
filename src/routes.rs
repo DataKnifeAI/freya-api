@@ -46,7 +46,10 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
     let (open_router, worker_url) = {
         let cfg = state.config.read().await;
-        (cfg.openrouter_configured(), cfg.diffusion_worker_url.clone())
+        (
+            cfg.openrouter_configured(),
+            cfg.diffusion_worker_url.clone(),
+        )
     };
     let worker_ok = {
         let w = state.worker.read().await;
