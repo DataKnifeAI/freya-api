@@ -93,10 +93,8 @@ impl DiffusionWorkerClient {
             let t = resp.text().await.unwrap_or_default();
             return Err(anyhow!("worker unload failed: {t}"));
         }
-        Ok(resp
-            .json()
-            .await
-            .unwrap_or(json!({ "ok": true, "loadedInVram": false })))
+        let v: Value = resp.json().await.context("worker unload body")?;
+        Ok(v)
     }
 
     pub async fn list_loras(&self) -> Result<Vec<LocalAsset>> {

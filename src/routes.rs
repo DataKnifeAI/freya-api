@@ -838,8 +838,10 @@ pub async fn worker_stop(State(state): State<AppState>) -> ApiResult<Json<Value>
 }
 
 pub async fn worker_unload(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let worker = state.worker.read().await;
-    let client = worker.as_ref().ok_or(ApiError::NoWorker)?;
+    let client = {
+        let worker = state.worker.read().await;
+        worker.as_ref().ok_or(ApiError::NoWorker)?.clone()
+    };
     let v = client.unload().await.map_err(ApiError::from)?;
     Ok(Json(v))
 }
