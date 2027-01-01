@@ -5155,8 +5155,12 @@ mod tests {
         assert!(lower.contains("pussy"), "{out}");
         assert!(!lower.contains("penis"), "{out}");
         assert!(cancel.is_empty(), "{cancel:?}");
-        let (out, cancel) =
-            apply_adult_assumptions("nude, 1girl, solo", "another one, nude, 1girl, solo", "nipples", &a);
+        let (out, cancel) = apply_adult_assumptions(
+            "nude, 1girl, solo",
+            "another one, nude, 1girl, solo",
+            "nipples",
+            &a,
+        );
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("navel"), "{out}");
         assert!(!lower.contains("nipples"), "{out}");
@@ -5180,14 +5184,10 @@ mod tests {
 
     #[test]
     fn correction_subject_pair_ignores_no_anatomy_tags() {
-        assert!(correction_subject_pair(
-            "another one, nude, 1girl, solo, no nipples"
-        )
-        .is_none());
-        assert!(correction_subject_pair(
-            "another one, nude, 1girl, solo, nipples, navel"
-        )
-        .is_none());
+        assert!(correction_subject_pair("another one, nude, 1girl, solo, no nipples").is_none());
+        assert!(
+            correction_subject_pair("another one, nude, 1girl, solo, nipples, navel").is_none()
+        );
         assert!(correction_subject_pair("Draw a cat, no, the dog").is_some());
     }
 
