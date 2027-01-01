@@ -2193,28 +2193,8 @@ fn insert_tags_after_nude(prompt: &str, tags: &[String]) -> String {
 }
 
 fn assumption_cancelled(ask: &str, negative: &str, tag: &str) -> bool {
-    if phrase_present(negative, tag) {
-        return true;
-    }
-    let ask_l = ask.to_ascii_lowercase();
-    let tag_l = tag.to_ascii_lowercase();
-    for part in ask_l.split([',', ';']) {
-        let p = part.trim();
-        for prefix in ["no ", "not ", "without ", "dont ", "don't "] {
-            let Some(rest) = p.strip_prefix(prefix) else {
-                continue;
-            };
-            let rest = rest
-                .trim_start_matches("a ")
-                .trim_start_matches("an ")
-                .trim_start_matches("the ")
-                .trim();
-            if rest.eq_ignore_ascii_case(&tag_l) || phrase_present(rest, tag) {
-                return true;
-            }
-        }
-    }
-    false
+    let _ = ask;
+    phrase_present(negative, tag)
 }
 
 /// Generic nude: stamp common anatomy after `nude`. Cancelled tokens go to
@@ -5176,7 +5156,7 @@ mod tests {
         assert!(!lower.contains("penis"), "{out}");
         assert!(cancel.is_empty(), "{cancel:?}");
         let (out, cancel) =
-            apply_adult_assumptions("nude, 1girl, solo", "another one, nude, no nipples", "", &a);
+            apply_adult_assumptions("nude, 1girl, solo", "another one, nude, 1girl, solo", "nipples", &a);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("navel"), "{out}");
         assert!(!lower.contains("nipples"), "{out}");
