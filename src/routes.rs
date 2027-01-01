@@ -847,6 +847,32 @@ pub async fn worker_unload(State(state): State<AppState>) -> ApiResult<Json<Valu
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TagsMapRequest {
+    #[serde(default)]
+    pub text: String,
+}
+
+pub async fn tags_map(
+    State(state): State<AppState>,
+    Json(req): Json<TagsMapRequest>,
+) -> Json<Value> {
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Json(json!({ "prompt": "" }));
+    }
+    let (tags_url, tags_ttl) = {
+        let cfg = state.config.read().await;
+        (cfg.tags_url.clone(), cfg.tags_refresh_secs)
+    };
+    let matrix = crate::tag_roles::load_matrix_await(&tags_url, tags_ttl).await;
+    let prompt = matrix
+        .as_ref()
+        .and_then(|m| crate::tag_roles::prompt_from_natural(&text, m))
+        .unwrap_or(text);
+    Json(json!({ "prompt": prompt }))
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistRequest {
     pub mode: String,
