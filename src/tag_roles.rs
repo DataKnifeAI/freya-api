@@ -631,6 +631,14 @@ pub async fn load_matrix(configured: &str, ttl_secs: u64) -> Option<TagMatrix> {
     hit
 }
 
+/// LAST IMAGE mapping cannot fail-open on a cold replica: wait for one fetch.
+pub async fn load_matrix_await(configured: &str, ttl_secs: u64) -> Option<TagMatrix> {
+    if let Some(hit) = load_matrix(configured, ttl_secs).await {
+        return Some(hit);
+    }
+    fetch_into_cache(configured).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
