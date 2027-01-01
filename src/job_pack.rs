@@ -92,13 +92,20 @@ pub fn sanitize_dest_prefix(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(t.to_string()))
 }
 
-/// Request size wins; else pack size; else still-kind preset.
+/// Request size, then this request's still kind, then pack size, then pack kind.
 pub fn resolve_size(
     req_size: Option<&str>,
     req_kind: Option<&str>,
     pack: Option<&JobPack>,
 ) -> Option<String> {
     if let Some(s) = req_size.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = req_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(still_kind_size)
+    {
         return Some(s.to_string());
     }
     if let Some(s) = pack
@@ -108,11 +115,9 @@ pub fn resolve_size(
     {
         return Some(s.to_string());
     }
-    let kind = req_kind
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| pack.and_then(|p| p.still_kind.as_deref()));
-    kind.and_then(still_kind_size).map(str::to_string)
+    pack.and_then(|p| p.still_kind.as_deref())
+        .and_then(still_kind_size)
+        .map(str::to_string)
 }
 
 pub fn normalize_pack(mut pack: JobPack) -> Result<JobPack, String> {
@@ -168,7 +173,7 @@ mod tests {
         );
         assert_eq!(
             resolve_size(None, Some("bust"), Some(&pack)).as_deref(),
-            Some("1024x1024")
+            Some("832x1216")
         );
         assert_eq!(
             resolve_size(None, Some("bust"), None).as_deref(),

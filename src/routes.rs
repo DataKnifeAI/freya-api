@@ -81,8 +81,8 @@ pub async fn job_pack_put(
         let mut cfg = state.config.write().await;
         cfg.studio.job_pack = Some(pack.clone());
     }
-    let _ = state.persist_secrets().await;
-    Ok(Json(json!({ "pack": pack, "persisted": true })))
+    let persisted = state.persist_secrets().await.is_ok();
+    Ok(Json(json!({ "pack": pack, "persisted": persisted })))
 }
 
 pub async fn job_pack_delete(State(state): State<AppState>) -> Json<Value> {
@@ -90,8 +90,8 @@ pub async fn job_pack_delete(State(state): State<AppState>) -> Json<Value> {
         let mut cfg = state.config.write().await;
         cfg.studio.job_pack = None;
     }
-    let _ = state.persist_secrets().await;
-    Json(json!({ "pack": Value::Null, "persisted": true }))
+    let persisted = state.persist_secrets().await.is_ok();
+    Json(json!({ "pack": Value::Null, "persisted": persisted }))
 }
 
 /// Proxy worker GPU/runtime stats; enrich VRAM from host `nvidia-smi` when worker returns null.
