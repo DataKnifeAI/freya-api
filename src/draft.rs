@@ -5175,28 +5175,21 @@ mod tests {
         assert!(lower.contains("pussy"), "{out}");
         assert!(!lower.contains("penis"), "{out}");
         assert!(cancel.is_empty(), "{cancel:?}");
-        let (out, cancel) = apply_adult_assumptions(
-            "nude, 1girl, solo",
-            "another one, nude, no nipples",
-            "",
-            &a,
-        );
+        let (out, cancel) =
+            apply_adult_assumptions("nude, 1girl, solo", "another one, nude, no nipples", "", &a);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("navel"), "{out}");
         assert!(!lower.contains("nipples"), "{out}");
         assert_eq!(cancel, vec!["nipples".to_string()]);
-        let (out, cancel) = apply_adult_assumptions(
-            "nude, 1boy, solo",
-            "nude, 1boy",
-            "pussy, nipples",
-            &a,
-        );
+        let (out, cancel) =
+            apply_adult_assumptions("nude, 1boy, solo", "nude, 1boy", "pussy, nipples", &a);
         let lower = out.to_ascii_lowercase();
         assert!(lower.contains("penis"), "{out}");
         assert!(!lower.contains("nipples"), "{out}");
         assert!(!lower.contains("pussy"), "{out}");
         assert!(cancel.iter().any(|t| t == "nipples"), "{cancel:?}");
-        let (sfw, cancel) = apply_adult_assumptions("1girl, solo, smile", "1girl, solo, smile", "", &a);
+        let (sfw, cancel) =
+            apply_adult_assumptions("1girl, solo, smile", "1girl, solo, smile", "", &a);
         assert!(!sfw.to_ascii_lowercase().contains("nipples"), "{sfw}");
         assert!(cancel.is_empty());
     }
