@@ -172,7 +172,7 @@ mod tests {
         let exact = "standing, kissing";
         let llm = [
             "beech".into(),
-            "nite".into(),
+            "night".into(),
             "long sleeve".into(),
             "blond hair".into(),
             "nipples".into(),
