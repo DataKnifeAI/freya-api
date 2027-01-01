@@ -45,6 +45,9 @@ pub struct StudioPrefs {
     /// Sampler, CFG, steps, clip skip, seed, and the rest of the next local generate.
     #[serde(default)]
     pub generation: crate::genmeta::GenerationSettings,
+    /// Agent job contract (size/kind/dest). Not a style pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_pack: Option<crate::job_pack::JobPack>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -62,6 +65,8 @@ pub struct StudioPatch {
     pub pinned_loras: Option<Vec<Value>>,
     #[serde(default)]
     pub generation: Option<crate::genmeta::GenerationSettings>,
+    #[serde(default)]
+    pub job_pack: Option<crate::job_pack::JobPack>,
 }
 
 pub fn normalize_backend(raw: &str) -> Result<String, String> {
@@ -114,6 +119,9 @@ pub fn apply_patch(prefs: &mut StudioPrefs, patch: StudioPatch) -> Result<(), St
     }
     if let Some(generation) = patch.generation {
         prefs.generation = generation;
+    }
+    if let Some(pack) = patch.job_pack {
+        prefs.job_pack = Some(crate::job_pack::normalize_pack(pack)?);
     }
     Ok(())
 }
