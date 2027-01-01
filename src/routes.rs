@@ -2662,10 +2662,7 @@ async fn execute_chat_action(
                         })
                 };
                 let (merged, mut cancelled) = if tag_override {
-                    (
-                        merged,
-                        crate::draft::prompt_cancel_tokens(&settings_prompt),
-                    )
+                    (merged, crate::draft::prompt_cancel_tokens(&settings_prompt))
                 } else {
                     crate::draft::apply_adult_assumptions(
                         &merged,
