@@ -63,32 +63,22 @@ fn edit_close(a: &str, b: &str) -> bool {
     if a.len() < 4 || b.len() < 4 {
         return false;
     }
-    if a.len().abs_diff(b.len()) > 1 {
+    if a.len().abs_diff(b.len()) > 2 {
         return false;
     }
-    // Same 1-edit as spoken tokens (blond/blonde).
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if shorter.len() == longer.len() {
-        return shorter.iter().zip(longer).filter(|(x, y)| x != y).count() == 1;
-    }
-    // insert/delete one
-    let mut i = 0;
-    let mut j = 0;
-    let mut skipped = false;
-    while i < shorter.len() && j < longer.len() {
-        if shorter[i] == longer[j] {
-            i += 1;
-            j += 1;
-            continue;
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let mismatches = {
+        // cheap: if lens equal, count diffs
+        if x.len() == y.len() {
+            x.iter().zip(y).filter(|(p, q)| p != q).count()
+        } else {
+            2 // treat as 2-edit candidate; prefix check below
         }
-        if skipped {
-            return false;
-        }
-        skipped = true;
-        j += 1;
+    };
+    if mismatches == 1 {
+        return true;
     }
-    true
+    a.len() >= 4 && b.len() >= 4 && a.chars().take(2).eq(b.chars().take(2))
 }
 
 pub fn merge_nl_map(
@@ -190,7 +180,7 @@ mod tests {
         let got = merge_nl_map(request, Some(exact), &llm, &m).expect("mapped");
         let lower = got.to_ascii_lowercase();
         assert!(lower.contains("beach"), "{got}");
-        assert!(lower.contains("night") || lower.contains("nite"), "{got}");
+        assert!(lower.contains("night"), "{got}");
         assert!(lower.contains("long sleeves"), "{got}");
         assert!(lower.contains("blonde hair"), "{got}");
         assert!(lower.contains("kissing"), "{got}");

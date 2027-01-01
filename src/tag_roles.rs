@@ -377,9 +377,12 @@ fn fix_spoken_token(vocab: &[String], w: &str) -> String {
     }
     vocab
         .iter()
-        .filter(|v| v.len().abs_diff(w.len()) <= 1)
-        .filter(|v| edit_dist(v, &w) == 1)
-        .min_by_key(|v| v.len())
+        .filter(|v| v.len().abs_diff(w.len()) <= 2)
+        .filter(|v| {
+            let d = edit_dist(v, &w);
+            d == 1 || (d == 2 && w.len() >= 4 && v.starts_with(&w.chars().take(2).collect::<String>()))
+        })
+        .min_by_key(|v| (edit_dist(v, &w), v.len()))
         .cloned()
         .unwrap_or(w)
 }
@@ -774,6 +777,7 @@ mod tests {
             Some("long sleeves")
         );
         assert_eq!(resolve_spoken_tag(&m, "beech").as_deref(), Some("beach"));
+        assert_eq!(resolve_spoken_tag(&m, "nite").as_deref(), Some("night"));
         assert_eq!(resolve_spoken_tag(&m, "smirking").as_deref(), Some("smirk"));
         assert!(resolve_spoken_tag(&m, "nipples").is_none());
     }
