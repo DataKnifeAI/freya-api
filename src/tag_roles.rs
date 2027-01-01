@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const RELEASES_LATEST: &str = "https://api.github.com/repos/DataKnifeAI/freya-tags/releases/latest";
 const RAW_TMPL: &str =
     "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/{tag}/dist/freya-tags.json";
+const MAIN_DIST: &str =
+    "https://raw.githubusercontent.com/DataKnifeAI/freya-tags/main/dist/freya-tags.json";
 const DEFAULT_TTL: u64 = 900;
 
 struct CacheInner {
@@ -527,7 +529,11 @@ fn valid_release_tag(tag: &str) -> bool {
 async fn resolve_json_url(client: &reqwest::Client, configured: &str) -> Option<String> {
     let configured = configured.trim();
     if configured.is_empty() || configured.eq_ignore_ascii_case("latest") {
-        latest_release_json_url(client).await
+        Some(
+            latest_release_json_url(client)
+                .await
+                .unwrap_or_else(|| MAIN_DIST.to_string()),
+        )
     } else {
         Some(configured.to_string())
     }

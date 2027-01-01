@@ -125,6 +125,7 @@ pub fn merge_nl_map(
 }
 
 /// LLM + spoken fuzzy. Timeout or bad JSON keeps `exact`.
+/// Matrix miss still runs the LLM so LAST IMAGE is not the chat sentence.
 pub async fn map_natural(
     or: &OpenRouterClient,
     router_model: &str,
@@ -132,9 +133,6 @@ pub async fn map_natural(
     exact: Option<&str>,
     matrix: Option<&TagMatrix>,
 ) -> Option<String> {
-    let Some(matrix) = matrix else {
-        return exact.map(str::to_string);
-    };
     let model = crate::router::resolve_router_model(router_model);
     let user = nl_map_user(request, exact);
     let fut = or.chat(nl_map_system(), &user, Some(model.as_str()));
@@ -142,7 +140,42 @@ pub async fn map_natural(
         Ok(Ok(text)) => parse_nl_map_tags(&text),
         _ => Vec::new(),
     };
-    merge_nl_map(request, exact, &llm, matrix).or_else(|| exact.map(str::to_string))
+    if let Some(matrix) = matrix {
+        merge_nl_map(request, exact, &llm, matrix).or_else(|| exact.map(str::to_string))
+    } else {
+        merge_llm_only(request, exact, &llm).or_else(|| exact.map(str::to_string))
+    }
+}
+
+pub fn merge_llm_only(request: &str, exact: Option<&str>, llm_tags: &[String]) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(exact) = exact {
+        for t in exact.split(',') {
+            let t = t.trim();
+            if t.is_empty() || out.iter().any(|x| x == t) {
+                continue;
+            }
+            out.push(t.to_string());
+        }
+    }
+    for raw in llm_tags {
+        let tag = raw.trim().to_ascii_lowercase().replace('_', " ");
+        if tag.is_empty() {
+            continue;
+        }
+        if !request_supports_tag(request, &tag) && !request_supports_tag(request, raw) {
+            continue;
+        }
+        if out.iter().any(|x| x == &tag) {
+            continue;
+        }
+        out.push(tag);
+    }
+    if out.len() < 2 {
+        None
+    } else {
+        Some(out.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +235,24 @@ mod tests {
         assert!(!edit_close("night", "nice"));
         assert!(!edit_close("beach", "bean"));
         assert!(!edit_close("nite", "night"));
+    }
+
+    #[test]
+    fn merge_llm_only_stamps_without_a_matrix() {
+        let request =
+            "Draw her standing on a beach at night in long sleeves, kissing, with blonde hair";
+        let llm = [
+            "standing".into(),
+            "beach".into(),
+            "night".into(),
+            "kissing".into(),
+            "blonde hair".into(),
+            "nipples".into(),
+        ];
+        let got = merge_llm_only(request, None, &llm).expect("mapped");
+        let lower = got.to_ascii_lowercase();
+        assert!(lower.contains("beach") && lower.contains("kissing"), "{got}");
+        assert!(!lower.contains("nipples"), "{got}");
+        assert!(!lower.contains("draw her"), "{got}");
     }
 }
