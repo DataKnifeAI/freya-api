@@ -578,6 +578,21 @@ fn starts_like_english_scene(lower: &str) -> bool {
     HEADS.iter().any(|h| lower.starts_with(h))
 }
 
+/// `auto` detects from the line; `tags` never rewrite; `nl` always maps to matrix tags.
+pub fn resolve_prompt_format(pref: &str, prompt: &str) -> &'static str {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "tags" | "tag" | "sd" => "tags",
+        "nl" | "natural" | "english" | "prose" => "nl",
+        _ => {
+            if looks_like_tag_prompt(&prompt.to_ascii_lowercase()) {
+                "tags"
+            } else {
+                "nl"
+            }
+        }
+    }
+}
+
 /// Whole message is "do that again", not a sentence that happens to say again.
 fn is_whole_message_redo(lower: &str) -> bool {
     matches!(
@@ -2168,5 +2183,24 @@ mod tests {
         assert!(!looks_like_tag_prompt(
             "forest clearing, cute front-view game sprite, bright colors"
         ));
+        assert_eq!(
+            resolve_prompt_format("tags", "draw her on a beach at night"),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format("nl", "1girl, solo, looking at viewer"),
+            "nl"
+        );
+        assert_eq!(
+            resolve_prompt_format(
+                "auto",
+                "kissing, blonde hair, beach, night, long sleeves"
+            ),
+            "tags"
+        );
+        assert_eq!(
+            resolve_prompt_format("auto", "draw her standing on a beach at night, kissing"),
+            "nl"
+        );
     }
 }

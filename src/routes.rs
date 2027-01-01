@@ -2570,17 +2570,33 @@ async fn execute_chat_action(
             {
                 let (tags, negatives) =
                     community_shared_tags_for_pins(state, pinned, &prompt).await;
-                let mut base = prompt;
-                // Tag-soup stays as written. Prose is rewritten to matrix tags so
-                // CLIP is not spent on "Draw her standing on a beach…".
-                if !crate::router::looks_like_tag_prompt(&base.to_ascii_lowercase()) {
+                let mut base = prompt.clone();
+                let pref = args
+                    .get("promptFormat")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        // blocking: we already hold no config lock here
+                        String::new()
+                    });
+                let pref = if pref.is_empty() {
+                    state
+                        .config
+                        .read()
+                        .await
+                        .alignment_prefs()
+                        .local_prompt_format
+                } else {
+                    pref
+                };
+                let resolved = crate::router::resolve_prompt_format(&pref, &base);
+                if resolved == "nl" {
                     let (tags_url, tags_ttl) = {
                         let cfg = state.config.read().await;
                         (cfg.tags_url.clone(), cfg.tags_refresh_secs)
                     };
                     if let Some(matrix) = crate::tag_roles::load_matrix(&tags_url, tags_ttl).await {
-                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix)
-                        {
+                        if let Some(tagged) = crate::tag_roles::prompt_from_natural(&base, &matrix) {
                             base = tagged;
                         }
                     }
@@ -2593,6 +2609,7 @@ async fn execute_chat_action(
                 };
                 if let Some(obj) = args.as_object_mut() {
                     obj.insert("prompt".into(), json!(merged));
+                    obj.insert("promptFormat".into(), json!(resolved));
                     let has_neg = obj
                         .get("negativePrompt")
                         .and_then(|v| v.as_str())
@@ -2629,6 +2646,9 @@ async fn execute_chat_action(
             if let Some(obj) = clean_args.as_object_mut() {
                 if let Some(prompt) = args.get("prompt") {
                     obj.insert("prompt".into(), prompt.clone());
+                }
+                if let Some(fmt) = args.get("promptFormat") {
+                    obj.insert("promptFormat".into(), fmt.clone());
                 }
                 if let Some(neg) = args.get("negativePrompt") {
                     obj.insert("negativePrompt".into(), neg.clone());
