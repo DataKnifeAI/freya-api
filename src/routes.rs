@@ -2589,14 +2589,6 @@ async fn execute_chat_action(
             enrich_civitai_images_args(&mut args, pinned);
             let model_id = json_i64(args.get("modelId"));
             let version_id = json_i64(args.get("modelVersionId"));
-            if model_id.filter(|n| *n > 0).is_none() && version_id.filter(|n| *n > 0).is_none() {
-                return json!({
-                    "type": ty,
-                    "status": "error",
-                    "args": args,
-                    "error": "modelId or modelVersionId is required (pin a LoRA or pass ids)"
-                });
-            }
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
             let cursor = args.get("cursor").and_then(|v| v.as_str());
             let page_no = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32);
@@ -9955,11 +9947,6 @@ pub async fn civitai_images(
 ) -> ApiResult<Json<serde_json::Value>> {
     let model_id = q.model_id.filter(|n| *n > 0);
     let version_id = q.model_version_id.filter(|n| *n > 0);
-    if model_id.is_none() && version_id.is_none() {
-        return Err(ApiError::Msg(
-            "modelId or modelVersionId is required".into(),
-        ));
-    }
     let allow_nsfw = state.config.read().await.alignment_prefs().allow_nsfw_local;
     let limit = q.limit.unwrap_or(20);
     let tags = q
