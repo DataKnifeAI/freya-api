@@ -173,6 +173,20 @@ pub struct CommunityImagesFilter<'a> {
     pub tags: &'a [String],
 }
 
+/// First usable catalog card for an image search: LoRA-family before checkpoints.
+pub fn pick_image_search_model(cards: &[CivitaiModelCard]) -> Option<&CivitaiModelCard> {
+    let loraish = |t: &str| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "lora" | "locon" | "dora" | "lycoris"
+        )
+    };
+    cards
+        .iter()
+        .find(|c| c.id > 0 && loraish(&c.model_type))
+        .or_else(|| cards.iter().find(|c| c.id > 0))
+}
+
 /// First page is about 20. Civitai accepts up to 200; keep a smaller ceiling.
 /// Also the max for Freya's `/v1/civitai/search` result cap (`freya.civitaiSearchLimit`).
 const COMMUNITY_IMAGE_LIMIT_MAX: u32 = 100;
@@ -1099,15 +1113,33 @@ impl CivitaiClient {
         &self,
         filter: CommunityImagesFilter<'_>,
     ) -> Result<CommunityImagePage> {
-        let model_id = filter.model_id.filter(|n| *n > 0);
-        let version_id = filter.version_id.filter(|n| *n > 0);
+        let mut model_id = filter.model_id.filter(|n| *n > 0);
+        let mut version_id = filter.version_id.filter(|n| *n > 0);
+        let query_q = filter.query.map(str::trim).filter(|s| !s.is_empty());
+        let mut resolved_from_query = false;
+        if model_id.is_none() && version_id.is_none() {
+            if let Some(q) = query_q {
+                let cards = self
+                    .search_types(q, 8, &["LORA", "LoCon", "DoRA"], filter.allow_nsfw)
+                    .await?;
+                if let Some(card) = pick_image_search_model(&cards) {
+                    model_id = Some(card.id);
+                    if version_id.is_none() {
+                        version_id = card.version_id.filter(|n| *n > 0);
+                    }
+                    resolved_from_query = true;
+                } else {
+                    return Ok(CommunityImagePage {
+                        items: vec![],
+                        next_cursor: None,
+                        next_page: None,
+                    });
+                }
+            }
+        }
         let limit = filter.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
         let tag_ids = numeric_tag_ids(filter.tags);
-        let local_filter = filter
-            .query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some()
+        let local_filter = (!resolved_from_query && query_q.is_some())
             || filter
                 .tags
                 .iter()
@@ -4004,6 +4036,19 @@ mod tests {
         assert!(browse.contains("withMeta=true"));
         assert!(!browse.contains("modelId="));
         assert!(!browse.contains("modelVersionId="));
+
+        let ckpt = parse_model_card(
+            &json!({"id": 1, "name": "Example Ckpt", "type": "Checkpoint", "modelVersions": [{"id": 11}]}),
+            false,
+        );
+        let lora = parse_model_card(
+            &json!({"id": 2, "name": "Example Character", "type": "LORA", "modelVersions": [{"id": 22}]}),
+            false,
+        );
+        assert_eq!(
+            pick_image_search_model(&[ckpt, lora]).map(|c| c.id),
+            Some(2)
+        );
 
         let payload = json!({
             "items": [
