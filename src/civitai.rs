@@ -4047,10 +4047,7 @@ mod tests {
             &json!({"id": 1, "name": "Example Ckpt", "type": "Checkpoint", "modelVersions": [{"id": 11}]}),
             false,
         );
-        assert_eq!(
-            pick_image_search_model(&[ckpt_only]).map(|c| c.id),
-            Some(1)
-        );
+        assert_eq!(pick_image_search_model(&[ckpt_only]).map(|c| c.id), Some(1));
 
         let payload = json!({
             "items": [
