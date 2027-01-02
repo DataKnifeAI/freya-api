@@ -1120,7 +1120,7 @@ impl CivitaiClient {
         if model_id.is_none() && version_id.is_none() {
             if let Some(q) = query_q {
                 let cards = self
-                    .search_types(q, 8, &["LORA", "LoCon", "DoRA"], filter.allow_nsfw)
+                    .search_types(q, 8, DEFAULT_SEARCH_TYPES, filter.allow_nsfw)
                     .await?;
                 if let Some(card) = pick_image_search_model(&cards) {
                     model_id = Some(card.id);
@@ -1128,12 +1128,6 @@ impl CivitaiClient {
                         version_id = card.version_id.filter(|n| *n > 0);
                     }
                     resolved_from_query = true;
-                } else {
-                    return Ok(CommunityImagePage {
-                        items: vec![],
-                        next_cursor: None,
-                        next_page: None,
-                    });
                 }
             }
         }
@@ -4048,6 +4042,14 @@ mod tests {
         assert_eq!(
             pick_image_search_model(&[ckpt, lora]).map(|c| c.id),
             Some(2)
+        );
+        let ckpt_only = parse_model_card(
+            &json!({"id": 1, "name": "Example Ckpt", "type": "Checkpoint", "modelVersions": [{"id": 11}]}),
+            false,
+        );
+        assert_eq!(
+            pick_image_search_model(&[ckpt_only]).map(|c| c.id),
+            Some(1)
         );
 
         let payload = json!({
