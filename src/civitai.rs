@@ -1101,9 +1101,6 @@ impl CivitaiClient {
     ) -> Result<CommunityImagePage> {
         let model_id = filter.model_id.filter(|n| *n > 0);
         let version_id = filter.version_id.filter(|n| *n > 0);
-        if model_id.is_none() && version_id.is_none() {
-            return Err(anyhow!("modelId or modelVersionId is required"));
-        }
         let limit = filter.limit.clamp(1, COMMUNITY_IMAGE_LIMIT_MAX);
         let tag_ids = numeric_tag_ids(filter.tags);
         let local_filter = filter
@@ -4003,6 +4000,10 @@ mod tests {
         let tagged =
             images_list_url_filtered(Some(1001), Some(2002), false, 24, None, None, &[12, 34]);
         assert!(tagged.contains("tags=12,34"));
+        let browse = images_list_url_filtered(None, None, false, 20, None, None, &[]);
+        assert!(browse.contains("withMeta=true"));
+        assert!(!browse.contains("modelId="));
+        assert!(!browse.contains("modelVersionId="));
 
         let payload = json!({
             "items": [
